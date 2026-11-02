@@ -1,0 +1,17 @@
+source,attempt,after_write,stamp_ms,gate_wait_ms
+subscription,1,true,0.66,36.06
+subscription,2,true,0.57,46.82
+subscription,3,true,0.40,41.80
+subscription,4,false,0.74,0.00
+subscription,5,true,0.36,38.43
+subscription,6,true,1.10,37.80
+subscription,7,true,0.56,41.83
+subscription,8,false,0.60,0.00
+slot,1,true,0.45,249.47
+slot,2,true,0.61,234.64
+slot,3,true,0.35,246.34
+slot,4,false,0.52,0.00
+slot,5,true,0.32,241.49
+slot,6,true,0.53,446.06
+slot,7,true,0.68,240.19
+slot,8,false,0.79,0.00
