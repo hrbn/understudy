@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.6
+          args: --build-tags integration
+      - name: Unit tests
+        run: |
+          go test -race -coverprofile=cover.out ./...
+          go tool cover -func=cover.out
+      - name: Fuzz
+        run: make fuzz
+
+  integration:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        versions:
+          - { primary: "15", shadow: "15" }
+          - { primary: "15", shadow: "19" }
+          - { primary: "18", shadow: "19" }
+          - { primary: "18", shadow: "18" }
+    name: integration (${{ matrix.versions.primary }} to ${{ matrix.versions.shadow }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Integration tests
+        env:
+          PG_PRIMARY_VERSION: ${{ matrix.versions.primary }}
+          PG_SHADOW_VERSION: ${{ matrix.versions.shadow }}
+        run: make it

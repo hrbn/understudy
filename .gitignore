@@ -1,0 +1,20 @@
+# Build output
+/bin/
+/dist/
+*.test
+*.out
+
+# Run reports
+/reports/
+
+# Local secrets
+secrets.yaml
+*.secrets.yaml
+.env
+.env.*
+
+# Compose volumes and generated certificates (holds a private key)
+/deploy/compose/volumes/
+/deploy/compose/certs/
+
+.DS_Store
