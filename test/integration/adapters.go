@@ -85,6 +85,10 @@ func (r *JobRunner) Run(ctx context.Context, query model.Query, statementTimeout
 	switch {
 	case statementErr == nil:
 		if _, err := r.Connection.Exec(ctx, "COMMIT").ReadAll(); err != nil {
+			// A COMMIT cancelled by statement_timeout leaves the transaction
+			// open and aborted; without a ROLLBACK every later BEGIN on this
+			// connection fails with 25P02.
+			r.rollback(ctx)
 			return model.Result{}, fmt.Errorf("commit: %w", err)
 		}
 	case errors.As(statementErr, &serverError):

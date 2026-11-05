@@ -176,3 +176,28 @@ func equivalentDuration(got, want string) bool {
 	right, errRight := time.ParseDuration(strings.Trim(want, `"`))
 	return errLeft == nil && errRight == nil && left == right
 }
+
+func TestExampleConfigDecodes(t *testing.T) {
+	data, err := os.ReadFile("../../examples/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Default()
+	if err := decodeStrict(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(name string) (string, bool) { return "postgres://" + name, true }
+	if err := resolveReferences(&cfg, lookup); err != nil {
+		t.Fatal(err)
+	}
+	// The key file doesn't exist outside the demo container, so validate
+	// everything else.
+	cfg.Primary.KeyFile = ""
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "primary.key_file is required") ||
+		strings.Count(err.Error(), ";") != 0 {
+		t.Fatalf("validation: %v; want only the cleared key file reported", err)
+	}
+	if len(cfg.Compare.AllowColumnShape) != 0 {
+		t.Error("the demo must leave allow_column_shape empty so planted defect 1 stays visible")
+	}
+}

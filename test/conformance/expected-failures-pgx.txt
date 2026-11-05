@@ -1,0 +1,6 @@
+# pgx tests that fail through the proxy but pass directly against the
+# primary, each with its reason. One per line:
+#   <package> <TestName>  # reason
+# Failures that also happen directly against the primary are environmental
+# and aren't listed; conformance_test.go logs them.
+github.com/jackc/pgx/v5/pgconn TestConnectProtocolVersion32  # the proxy speaks protocol 3.0 and negotiates down (design non-goal), so a PG18 primary's 32-byte cancel key becomes the proxy's 4-byte one

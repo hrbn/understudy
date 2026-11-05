@@ -29,6 +29,12 @@ linters:
       - path: _test\.go
         linters:
           - gosec
+      # pgtest is test-only: it builds and runs the proxy binary, ps and
+      # docker-backed clients with arguments it constructs itself.
+      - path: internal/pgtest/
+        linters:
+          - gosec
+        text: G204
       # Test helpers take testing.TB and derive their context from t.Context(),
       # which contextcheck can't follow.
       - path: (internal/pgtest|test/integration)/

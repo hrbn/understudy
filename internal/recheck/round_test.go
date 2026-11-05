@@ -163,6 +163,24 @@ func TestPrimaryFailuresEndUnresolved(t *testing.T) {
 	}
 }
 
+func TestInfrastructureFailureInFirstPassIsNeverConfirmed(t *testing.T) {
+	cases := map[string]model.Candidate{
+		"shadow timeout":    candidate(rows(1, 1), failed("57014")),
+		"shadow connection": candidate(rows(1, 1), failed("08006")),
+		"primary timeout":   candidate(failed("57014"), rows(1, 1)),
+	}
+	for name, firstPass := range cases {
+		t.Run(name, func(t *testing.T) {
+			// P2 equals P0, which would confirm a real difference.
+			setup := newFixture([]testutil.Reply{reply(firstPass.P0)}, nil)
+			got := setup.round.Run(context.Background(), firstPass)
+			if got.Class != outcome.Unresolved || len(setup.budget.Charged) != 0 {
+				t.Fatalf("got %s with %d primary reads, want unresolved with none", got.Class, len(setup.budget.Charged))
+			}
+		})
+	}
+}
+
 func TestShadowAndStampFailuresEndUnresolved(t *testing.T) {
 	t.Run("shadow timeout", func(t *testing.T) {
 		setup := newFixture([]testutil.Reply{reply(rows(3, 1))}, []testutil.Reply{reply(failed("57014"))})
