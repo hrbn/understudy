@@ -18,8 +18,11 @@ jobs:
           go-version-file: go.mod
       - uses: golangci/golangci-lint-action@v8
         with:
-          version: v2.6
-          args: --build-tags integration
+          # Built from source with the Go version in go.mod: the release
+          # binaries are built with an older Go and refuse a newer module.
+          version: v2.16.0
+          install-mode: goinstall
+          args: --build-tags integration,conformance
       - name: Unit tests
         run: |
           go test -race -coverprofile=cover.out ./...
@@ -48,3 +51,13 @@ jobs:
           PG_PRIMARY_VERSION: ${{ matrix.versions.primary }}
           PG_SHADOW_VERSION: ${{ matrix.versions.shadow }}
         run: make it
+
+  conformance:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Conformance (pgx, psql, pgbench through the proxy)
+        run: make conformance

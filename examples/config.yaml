@@ -1,0 +1,70 @@
+# Understudy config for the Compose demo (bench/docker-compose.yml).
+#
+# Keys under primary, roles and replication are required. Everything else
+# has a default (internal/config/defaults.go); the values below either
+# differ from the default or are shown because the demo depends on them.
+# Durations are Go duration strings (30s, 100ms). Byte sizes take an
+# optional KiB, MiB or GiB suffix.
+
+listen: ":6432"                 # clients connect here instead of the primary
+admin_listen: "0.0.0.0:9187"    # /metrics, /healthz, /readyz, /debug/pprof
+
+primary:
+  address: primary:5432
+  server_name: primary          # must match the primary's certificate
+  ca_file: /etc/understudy/ca.pem
+  # The proxy presents the primary's own certificate and key to clients, so
+  # SCRAM-SHA-256-PLUS channel binding passes through unchanged.
+  cert_file: /etc/understudy/primary.pem
+  key_file: /etc/understudy/primary.key   # mode 0600 or stricter
+
+# DSNs for the proxy's own connections. ${NAME} resolves from secrets_file
+# first, then from the environment. The roles come from deploy/sql/.
+roles:
+  recheck_dsn: ${UNDERSTUDY_RECHECK_DSN}               # primary, as understudy_recheck
+  catalog_dsn: ${UNDERSTUDY_CATALOG_DSN}               # primary, as understudy_catalog
+  shadow_dsn: ${UNDERSTUDY_SHADOW_DSN}                 # shadow, as understudy_shadow
+  shadow_catalog_dsn: ${UNDERSTUDY_SHADOW_CATALOG_DSN} # shadow, as understudy_catalog
+
+replication:
+  publication: understudy_pub
+  subscription: understudy_sub  # its name on the shadow
+
+# secrets_file: /etc/understudy/secrets.yaml   # optional: YAML of NAME: value
+
+# Session settings that change query results. A SET of an allowlisted
+# setting is copied into shadow jobs; a SET of anything not in either list
+# marks the session tainted, and its reads are skipped.
+settings:
+  allowlist: [search_path, TimeZone, DateStyle, IntervalStyle,
+              extra_float_digits, bytea_output,
+              standard_conforming_strings, client_encoding]
+  ignore: [application_name, client_min_messages, statement_timeout,
+           lock_timeout, idle_in_transaction_session_timeout]
+
+classify:
+  denied_views: []        # schema-qualified views never to shadow
+  allowed_functions: []   # STABLE non-SQL functions known to read only published tables
+
+compare:
+  # Column type changes that are intended. The demo leaves this empty so
+  # planted defect 1 (entries.amount narrowed to numeric(18,2)) is
+  # reported as a Column shape mismatch.
+  allow_column_shape: []
+  #  - column: public.entries.amount
+  #    from: numeric(18,6)
+  #    to: numeric(18,2)
+
+drain:
+  deadline: 20s   # keep below Kubernetes' terminationGracePeriodSeconds
+
+run:
+  warmup: 30s       # the demo's load is steady from the start
+  duration: 15m     # 0 runs until SIGTERM or SIGINT
+  max_statements: 0 # 0 means no limit
+  max_shadowed: 0
+
+report:
+  dir: /reports
+  interim_interval: 1m
+  show_values: false   # true puts result values in mismatch examples
