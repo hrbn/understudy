@@ -72,8 +72,8 @@ FROM pg_publication_tables WHERE pubname = :'pub'
 \gexec
 
 -- Views and functions in the published tables' schemas, so application
--- queries that use them don't fail with 42501. docs/operations.md says how to
--- grant others.
+-- queries that use them don't fail with 42501. Views and functions in other
+-- schemas need the same grants to understudy_recheck and understudy_shadow.
 SELECT format('GRANT SELECT ON %I.%I TO understudy_recheck', schemaname, viewname)
 FROM pg_views
 WHERE schemaname IN (SELECT schemaname FROM pg_publication_tables WHERE pubname = :'pub')

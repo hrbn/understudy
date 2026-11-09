@@ -50,6 +50,30 @@ type RecordSink interface {
 	SendFinal(ctx context.Context, record StatementRecord)
 }
 
+// JobSink receives shadow jobs. Submit never blocks: a job it can't take is
+// dropped and counted with its reason.
+type JobSink interface {
+	Submit(job Job)
+}
+
+// BreakerReporter receives the result of every attempt on the shadow: a job a
+// worker ran, a progress poll, a shadow catalog refresh or a reconnect. ok is
+// false only for an infrastructure failure. ForceTrip holds the breaker open
+// until Release is called with the same reason, as preflight does while a
+// table resynchronizes.
+type BreakerReporter interface {
+	Attempt(ok bool)
+	ForceTrip(reason string)
+	Release(reason string)
+}
+
+// RunHealth receives what preflight learns about the subscription during the
+// run, for the verdict and the report.
+type RunHealth interface {
+	SetSubscriptionError(isFailing bool)
+	AddWarning(text string)
+}
+
 // Drainer is a session that can be asked to close at its next idle point,
 // and to close regardless at the deadline.
 type Drainer interface {

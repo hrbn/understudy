@@ -596,7 +596,8 @@ func (o *observer) finishResult(record *model.StatementRecord, head *request) {
 			record.Reason = outcome.LargeMessage
 		}
 	}
-	record.PrimaryDuration = o.now().Sub(started)
+	record.Completed = o.now()
+	record.PrimaryDuration = record.Completed.Sub(started)
 	o.result = resultProgress{}
 }
 

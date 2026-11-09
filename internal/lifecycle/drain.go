@@ -7,7 +7,8 @@ import (
 
 // drain runs the drain sequence and returns the exit code:
 //
-//  1. /readyz turns 503 and the listener closes.
+//  1. /readyz turns 503, DrainStarted runs (admission stops taking jobs)
+//     and the listener closes.
 //  2. Every session is asked to close at its next idle point.
 //  3. At the deadline, sessions still open close with 57P01 (each session
 //     enforces its deadline itself).
@@ -19,6 +20,9 @@ func drain(ctx context.Context, options Options) int {
 	logger := options.Logger
 	clock := options.Clock
 	options.Readiness.SetReady(false)
+	if options.DrainStarted != nil {
+		options.DrainStarted()
+	}
 	if options.Listener != nil {
 		if err := options.Listener.Close(); err != nil {
 			logger.Warn("closing the listener", "error", err)

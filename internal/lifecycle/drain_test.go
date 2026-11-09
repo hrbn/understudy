@@ -410,3 +410,30 @@ func TestContextCancelStopsLikeASignal(t *testing.T) {
 	cancel()
 	expectExit(t, exitCode, ExitNormal)
 }
+
+// DrainStarted runs once, after /readyz turns 503 and before the listener
+// closes, so admission stops taking jobs while the last clients finish.
+func TestDrainStartedRunsBetweenReadinessAndListenerClose(t *testing.T) {
+	fixture := newRunFixture()
+	var calls atomic.Int32
+	var readinessAtCall []bool
+	var wasListenerClosed bool
+	fixture.options.DrainStarted = func() {
+		calls.Add(1)
+		readinessAtCall = fixture.readiness.history()
+		wasListenerClosed = fixture.listener.isClosed.Load()
+	}
+	exitCode := fixture.start(t)
+	fixture.signals <- syscall.SIGTERM
+	expectExit(t, exitCode, ExitNormal)
+
+	if calls.Load() != 1 {
+		t.Fatalf("DrainStarted ran %d times, want 1", calls.Load())
+	}
+	if len(readinessAtCall) != 2 || readinessAtCall[1] {
+		t.Errorf("readiness when DrainStarted ran %v, want [true false]", readinessAtCall)
+	}
+	if wasListenerClosed {
+		t.Error("the listener closed before DrainStarted ran")
+	}
+}
