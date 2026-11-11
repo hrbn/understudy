@@ -1,0 +1,3 @@
+-- expect: large_message
+-- record: stub=large_message
+-- record: tag=SELECT 1

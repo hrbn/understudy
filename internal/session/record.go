@@ -39,6 +39,7 @@ func (e *recordEmitter) statement(record model.StatementRecord, unit unitPositio
 			CommandTag:      record.CommandTag,
 			SQLSTATE:        record.SQLSTATE,
 			PrimaryDuration: record.PrimaryDuration,
+			Completed:       record.Completed,
 			Reason:          outcome.TooLarge,
 		}
 	}

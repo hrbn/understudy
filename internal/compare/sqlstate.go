@@ -1,6 +1,6 @@
-// Package compare decides what a difference between two results means. In
-// milestone 0 it holds only the SQLSTATE classes table, which the recheck
-// round needs; the first-pass decision comes in milestone 2.
+// Package compare decides what a difference between two results means: the
+// first-pass table and the SQLSTATE classes table, both from the design's
+// Comparison section.
 package compare
 
 import (
