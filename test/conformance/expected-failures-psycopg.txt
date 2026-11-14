@@ -1,0 +1,5 @@
+# psycopg tests that fail through the proxy but pass directly against the
+# primary, each with its reason. One per line:
+#   <pytest node id>  # reason
+# Failures that also happen directly against the primary are environmental
+# and aren't listed; conformance_test.go logs them.

@@ -47,8 +47,9 @@ func (e decisionEvent) name() string {
 
 // recordingDecisions is the test's JobSink and OutcomeSink.
 type recordingDecisions struct {
-	mutex  sync.Mutex
-	events []decisionEvent
+	mutex      sync.Mutex
+	events     []decisionEvent
+	sqlByShape map[string][]string
 }
 
 func (r *recordingDecisions) Submit(job model.Job) {
@@ -58,6 +59,23 @@ func (r *recordingDecisions) Submit(job model.Job) {
 }
 
 func (r *recordingDecisions) Seen() {}
+
+func (r *recordingDecisions) DescribeShape(shape, sql string) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if r.sqlByShape == nil {
+		r.sqlByShape = map[string][]string{}
+	}
+	r.sqlByShape[shape] = append(r.sqlByShape[shape], sql)
+}
+
+func (r *recordingDecisions) described(shape string) []string {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return append([]string(nil), r.sqlByShape[shape]...)
+}
+
+func (r *recordingDecisions) ObserveLatency(time.Duration, time.Duration) {}
 
 func (r *recordingDecisions) Outcome(shape string, kind outcome.Kind, result outcome.Outcome, reason outcome.Reason) {
 	r.mutex.Lock()
@@ -215,6 +233,54 @@ func (h *harness) runRecord(record model.StatementRecord) decisionEvent {
 		h.t.Fatalf("%q: %d decisions, want 1", record.SQL, len(events)-before)
 	}
 	return events[len(events)-1]
+}
+
+// runHeld sends a read in a transaction block and checks that it is held:
+// no decision until the block ends.
+func (h *harness) runHeld(sql string) {
+	h.t.Helper()
+	before := len(h.decisions.list())
+	h.send(h.statement(sql))
+	if after := len(h.decisions.list()); after != before {
+		h.t.Fatalf("%q: %d decisions, want it held", sql, after-before)
+	}
+}
+
+// endBlock sends a COMMIT or ROLLBACK and returns the decisions it
+// released, without the statement's own.
+func (h *harness) endBlock(sql string) []decisionEvent {
+	h.t.Helper()
+	before := len(h.decisions.list())
+	h.send(h.statement(sql))
+	events := h.decisions.list()[before:]
+	if len(events) == 0 {
+		h.t.Fatalf("%q: no decision", sql)
+	}
+	return events[1:]
+}
+
+// decideInBlock runs a read in a block and returns its decision: at once if
+// it wasn't held, otherwise the one COMMIT releases.
+func (h *harness) decideInBlock(sql string) decisionEvent {
+	h.t.Helper()
+	before := len(h.decisions.list())
+	h.send(h.statement(sql))
+	if events := h.decisions.list(); len(events) > before {
+		return events[len(events)-1]
+	}
+	released := h.endBlock("COMMIT")
+	if len(released) != 1 {
+		h.t.Fatalf("%q: COMMIT released %d decisions, want 1", sql, len(released))
+	}
+	return released[0]
+}
+
+func eventNames(events []decisionEvent) []string {
+	names := make([]string, len(events))
+	for i, event := range events {
+		names[i] = event.name()
+	}
+	return names
 }
 
 // runQuery sends a simple Query's statements and its end record, and

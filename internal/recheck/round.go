@@ -1,6 +1,8 @@
 // Package recheck decides whether a first-pass difference is real or caused
-// by the shadow lagging. Milestone 0 has the round state machine; the budget,
-// scheduler and connection pool come in milestone 3.
+// by the shadow lagging: the round state machine (Round), the time budget
+// that pays for confirming reads (TimeBudget), the per-shape scheduler that
+// decides which candidate is rechecked next (Scheduler), and the connections
+// to the primary under the recheck role (Pool).
 package recheck
 
 import (
@@ -8,7 +10,6 @@ import (
 	"time"
 
 	"github.com/hrbn/understudy/internal/compare"
-	"github.com/hrbn/understudy/internal/digest"
 	"github.com/hrbn/understudy/internal/model"
 	"github.com/hrbn/understudy/internal/outcome"
 )
@@ -49,6 +50,10 @@ type Resolution struct {
 	Example *model.Example
 	// Reason explains an unresolved or unverified result, for logs.
 	Reason string
+	// IsDataStillChanging marks an unresolved result that used every round
+	// because the primary's result kept changing. The scheduler counts these
+	// to find churning shapes; a timeout or a failed read doesn't count.
+	IsDataStillChanging bool
 }
 
 // Round runs the recheck procedure.
@@ -59,15 +64,23 @@ type Round struct {
 	Budget    Budget
 	Clock     model.Clock
 	MaxRounds int
+	// Allowed is the compare.allow_column_shape list, the same one the first
+	// pass uses; nil allows no difference.
+	Allowed compare.AllowFunc
+	// ConfirmDelay is the wait before the confirming reread
+	// (recheck.confirm_delay).
+	ConfirmDelay time.Duration
 }
 
 // Run rechecks one candidate. For each round, with first primary result P0
 // and shadow result S:
 //
 //   - P2 is run on the primary.
-//   - S differs and P2 equals P0: confirmed.
 //   - S equals P2: not reproduced; the shadow agrees with a later primary
 //     state, which is what lag looks like.
+//   - S differs and P2 equals P0: after ConfirmDelay the primary is read
+//     again. If that read also equals P0, the mismatch is confirmed; if it
+//     equals S, not reproduced; otherwise it takes P2's place below.
 //   - P2 differs from both: the data is changing. P2 becomes the new P0, a new
 //     stamp is taken, S′ runs after the shadow has applied past it, and the
 //     next round starts.
@@ -91,30 +104,35 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
 	}
 	for round := 1; round <= r.MaxRounds; round++ {
 		resolution.Rounds = round
-		if !r.Budget.TryAcquire(primaryResult.Duration) {
-			return r.end(resolution, outcome.UnverifiedBudget, "budget refused round")
+		confirming, ended, hasEnded := r.readPrimary(ctx, &resolution, candidate.Query, primaryResult.Duration, "recheck")
+		if hasEnded {
+			return ended
 		}
-		timeout, admitted := r.Budget.Timeout(primaryResult.Duration)
-		if !admitted {
-			return r.end(resolution, outcome.UnverifiedBudget, "budget below minimum timeout")
-		}
-		confirming, err := r.Primary.Query(ctx, candidate.Query, timeout)
-		r.Budget.Charge(confirming.Duration)
-		resolution.PrimaryTime += confirming.Duration
-		if err != nil {
-			return r.end(resolution, outcome.Unresolved, "primary recheck failed: "+err.Error())
-		}
-		if isInfrastructureFailure(confirming) {
-			return r.end(resolution, outcome.Unresolved, "primary recheck failed with "+string(confirming.SQLSTATE))
-		}
-
-		if SameResult(shadowResult, confirming) {
+		if compare.Equal(confirming, shadowResult, r.Allowed) {
 			return r.end(resolution, outcome.NotReproduced, "")
 		}
-		if SameResult(confirming, primaryResult) {
-			resolution.Class = ConfirmedClass(confirming, shadowResult)
-			resolution.Example = &model.Example{Primary: confirming, Shadow: shadowResult}
-			return resolution
+		if compare.Equal(confirming, primaryResult, compare.AllowNone) {
+			// A commit is flushed, and can be applied on the shadow, before
+			// the primary makes it visible to new snapshots. A confirming
+			// read in that gap still sees P0's state. Reading again after
+			// ConfirmDelay sees the commit unless the committing backend
+			// was held up for longer.
+			if !r.wait(ctx, r.ConfirmDelay) {
+				return r.end(resolution, outcome.Unresolved, "stopped before the confirming reread")
+			}
+			reread, ended, hasEnded := r.readPrimary(ctx, &resolution, candidate.Query, primaryResult.Duration, "confirming reread")
+			if hasEnded {
+				return ended
+			}
+			if compare.Equal(reread, primaryResult, compare.AllowNone) {
+				resolution.Class = ConfirmedClass(reread, shadowResult)
+				resolution.Example = &model.Example{Primary: reread, Shadow: shadowResult}
+				return resolution
+			}
+			if compare.Equal(reread, shadowResult, r.Allowed) {
+				return r.end(resolution, outcome.NotReproduced, "the primary's reread matched the shadow")
+			}
+			confirming = reread
 		}
 		if round == r.MaxRounds {
 			break
@@ -131,12 +149,53 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
 		if isInfrastructureFailure(nextShadow) {
 			return r.end(resolution, outcome.Unresolved, "shadow recheck failed with "+string(nextShadow.SQLSTATE))
 		}
-		if SameResult(nextShadow, confirming) {
+		if compare.Equal(confirming, nextShadow, r.Allowed) {
 			return r.end(resolution, outcome.NotReproduced, "")
 		}
 		primaryResult, shadowResult = confirming, nextShadow
 	}
+	resolution.IsDataStillChanging = true
 	return r.end(resolution, outcome.Unresolved, "data kept changing")
+}
+
+// readPrimary runs one budgeted primary read. When the read can't be used,
+// hasEnded is true and ended is the candidate's resolution.
+func (r *Round) readPrimary(ctx context.Context, resolution *Resolution, query model.Query, estimate time.Duration,
+	purpose string,
+) (result model.Result, ended Resolution, hasEnded bool) {
+	if !r.Budget.TryAcquire(estimate) {
+		return model.Result{}, r.end(*resolution, outcome.UnverifiedBudget, "budget refused the "+purpose), true
+	}
+	timeout, isAdmitted := r.Budget.Timeout(estimate)
+	if !isAdmitted {
+		return model.Result{}, r.end(*resolution, outcome.UnverifiedBudget, "budget below the minimum timeout for the "+purpose), true
+	}
+	result, err := r.Primary.Query(ctx, query, timeout)
+	r.Budget.Charge(result.Duration)
+	resolution.PrimaryTime += result.Duration
+	if err != nil {
+		return model.Result{}, r.end(*resolution, outcome.Unresolved, "primary "+purpose+" failed: "+err.Error()), true
+	}
+	if isInfrastructureFailure(result) {
+		return model.Result{}, r.end(*resolution, outcome.Unresolved, "primary "+purpose+" failed with "+string(result.SQLSTATE)), true
+	}
+	return result, Resolution{}, false
+}
+
+// wait sleeps for delay on the round's clock, and returns false when ctx
+// ends first.
+func (r *Round) wait(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := r.Clock.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C():
+		return true
+	}
 }
 
 // isInfrastructureFailure reports a failed read whose error isn't the
@@ -158,15 +217,6 @@ func (r *Round) completedAt(result model.Result) time.Time {
 		return result.Completed
 	}
 	return r.Clock.Now()
-}
-
-// SameResult reports whether two results are equal: both failed with the
-// same SQLSTATE, or both succeeded with equal digests.
-func SameResult(left, right model.Result) bool {
-	if left.SQLSTATE.Failed() || right.SQLSTATE.Failed() {
-		return left.SQLSTATE == right.SQLSTATE
-	}
-	return digest.Equal(left.Digest, right.Digest)
 }
 
 // ConfirmedClass names a confirmed difference between the primary and the

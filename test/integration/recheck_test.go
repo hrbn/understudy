@@ -34,8 +34,11 @@ import (
 // source candidate, and logs what each scenario confirmed, dismissed and
 // left unresolved. Settings:
 //
-//	UNDERSTUDY_M0_SECONDS   length of each scenario (default 20)
-//	UNDERSTUDY_M0_DATA_DIR  if set, CSV results are written there
+//	UNDERSTUDY_M0_SECONDS          length of each scenario (default 20)
+//	UNDERSTUDY_M0_DATA_DIR         if set, CSV results are written there
+//	UNDERSTUDY_M0_SAMPLE_INTERVAL  wal.sample_interval for the stamps (default 100ms)
+//	UNDERSTUDY_M0_POLL_INTERVAL    gate.progress_poll_interval (default 50ms)
+//	UNDERSTUDY_M0_CONFIRM_DELAY    recheck.confirm_delay (default 100ms)
 const (
 	hotRows   = 2000   // ledger ids 1..hotRows are written by the writer
 	coldFirst = 100001 // ledger ids from here on are never written
@@ -96,6 +99,9 @@ type tally struct {
 	candidates       int
 	classCounts      map[outcome.Class]int
 	unresolvedReason map[string]int
+	// lagConfirmations describes each confirmed mismatch in a lag-only
+	// scenario by its rows, so a failure shows which side was ahead.
+	lagConfirmations []string
 	plantedReads     int
 	plantedConfirmed int
 	// plantedUnresolved counts planted reads whose recheck didn't finish,
@@ -186,6 +192,21 @@ type harness struct {
 	probes          *probeLog
 	isProbePaused   atomic.Bool
 	scenarioLength  time.Duration
+	confirmDelay    time.Duration
+}
+
+// durationSetting reads a positive duration from the environment.
+func durationSetting(t *testing.T, name string, fallback time.Duration) time.Duration {
+	t.Helper()
+	text := os.Getenv(name)
+	if text == "" {
+		return fallback
+	}
+	value, err := time.ParseDuration(text)
+	if err != nil || value <= 0 {
+		t.Fatalf("%s=%q isn't a positive duration", name, text)
+	}
+	return value
 }
 
 func scenarioLength(t *testing.T) time.Duration {
@@ -218,13 +239,14 @@ func TestRecheckHarness(t *testing.T) {
 		cluster:         cluster,
 		samplerCharges:  &chargeRecorder{byKind: map[string]time.Duration{}},
 		watcherBySource: map[string]*ProgressWatcher{},
+		confirmDelay:    durationSetting(t, "UNDERSTUDY_M0_CONFIRM_DELAY", 100*time.Millisecond),
 		probes:          &probeLog{},
 		scenarioLength:  scenarioLength(t),
 	}
 	h.sampler = wal.NewSampler(
 		&InsertPositionReader{Connection: pgtest.Connect(t, cluster.PrimaryDSN(t, pgtest.RoleCatalog))},
 		model.RealClock{}, h.samplerCharges,
-		wal.SamplerConfig{Interval: 100 * time.Millisecond, IdleInterval: 10 * time.Second})
+		wal.SamplerConfig{Interval: durationSetting(t, "UNDERSTUDY_M0_SAMPLE_INTERVAL", 100*time.Millisecond), IdleInterval: 10 * time.Second})
 	background.Go(func() { h.sampler.Run(ctx) })
 
 	shadowVersion, err := strconv.Atoi(cluster.QueryShadowValue(t, "SHOW server_version_num"))
@@ -245,7 +267,7 @@ func TestRecheckHarness(t *testing.T) {
 	}
 	sources := []string{"subscription", "slot"}
 	for _, name := range sources {
-		watcher := NewProgressWatcher(newSource[name](), 50*time.Millisecond, time.Second)
+		watcher := NewProgressWatcher(newSource[name](), durationSetting(t, "UNDERSTUDY_M0_POLL_INTERVAL", 50*time.Millisecond), time.Second)
 		h.watcherBySource[name] = watcher
 		background.Go(func() { watcher.Run(ctx) })
 	}
@@ -448,6 +470,9 @@ func (h *harness) runScenario(ctx context.Context, source string, scenario scena
 	for reason, count := range result.unresolvedReason {
 		t.Logf("  unresolved %d: %s", count, reason)
 	}
+	for _, confirmation := range result.lagConfirmations {
+		t.Logf("  confirmed lag-only difference: %s", confirmation)
+	}
 	if scenario.hasPlanted {
 		t.Logf("  planted: %d reads, %d confirmed, %d dismissed, unresolved %v",
 			result.plantedReads, result.plantedConfirmed, result.plantedDismissed, result.plantedUnresolved)
@@ -634,12 +659,13 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 		StatementTimeout: 5 * time.Second,
 	}
 	round := &recheck.Round{
-		Primary:   &PrimaryQuerier{Runner: JobRunner{Connection: recheckConnection, LockTimeout: time.Second}},
-		Shadow:    shadow,
-		Stamper:   h.sampler,
-		Budget:    budget,
-		Clock:     model.RealClock{},
-		MaxRounds: maxRounds,
+		Primary:      &PrimaryQuerier{Runner: JobRunner{Connection: recheckConnection, LockTimeout: time.Second}},
+		Shadow:       shadow,
+		Stamper:      h.sampler,
+		Budget:       budget,
+		Clock:        model.RealClock{},
+		MaxRounds:    maxRounds,
+		ConfirmDelay: h.confirmDelay,
 	}
 	random := rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 	for stopCtx.Err() == nil {
@@ -675,7 +701,7 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 			result.add(func(counts *tally) { counts.firstPassFailed++ })
 			continue
 		}
-		if recheck.SameResult(p0, shadowResult) {
+		if compare.Equal(p0, shadowResult, compare.AllowNone) {
 			result.add(func(counts *tally) {
 				counts.reads++
 				counts.matched++
@@ -702,6 +728,11 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 			if resolution.Class == outcome.Unresolved {
 				counts.unresolvedReason[resolution.Reason]++
 			}
+			if scenario.isLagOnly && resolution.Example != nil {
+				counts.lagConfirmations = append(counts.lagConfirmations, fmt.Sprintf(
+					"%s: P0 %s, S %s, P2 %s (rounds %d)", picked.query.SQL, describeRows(p0),
+					describeRows(resolution.Example.Shadow), describeRows(resolution.Example.Primary), resolution.Rounds))
+			}
 			if picked.isPlanted {
 				counts.plantedReads++
 				switch resolution.Class {
@@ -715,6 +746,22 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 			}
 		})
 	}
+}
+
+// describeRows prints a result's rows, or its SQLSTATE, for a log line.
+func describeRows(result model.Result) string {
+	if result.SQLSTATE.Failed() {
+		return "error " + string(result.SQLSTATE)
+	}
+	rows := make([]string, len(result.Rows))
+	for i, row := range result.Rows {
+		values := make([]string, len(row))
+		for j, value := range row {
+			values[j] = string(value)
+		}
+		rows[i] = "(" + strings.Join(values, ", ") + ")"
+	}
+	return "[" + strings.Join(rows, " ") + "]"
 }
 
 func (t *tally) add(update func(*tally)) {

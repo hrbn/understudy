@@ -53,6 +53,9 @@ type Classifier struct {
 	ruleCache   *lru[ruleKey, analysis]
 	workerGroup sync.WaitGroup
 
+	describedShapes sync.Map
+	describedCount  atomic.Int64
+
 	// stopMutex orders Send against Stop: once isStopping is set under the
 	// write lock, no send can put a record in a channel the workers have
 	// stopped reading.
@@ -241,6 +244,7 @@ func (w *worker) dropPending() {
 		for _, record := range state.pending {
 			w.classifier.countDrain(record)
 		}
+		w.dropHeld(state)
 		delete(w.sessions, id)
 	}
 }
@@ -257,6 +261,7 @@ func (w *worker) handle(record model.StatementRecord) {
 		w.flushPending(state, outcome.SplitMismatch)
 		state.isTainted = true
 		state.isUnitDirty = true
+		state.hasUnitUnknownWrite = true
 	}
 	state.lastSequence = record.Sequence
 	switch record.Kind {
@@ -273,6 +278,8 @@ func (w *worker) handle(record model.StatementRecord) {
 		w.finishQuery(state, record.StatementCount)
 	case model.RecordSessionEnd:
 		w.flushPending(state, outcome.SplitMismatch)
+		// The server rolls back a transaction still open at disconnect.
+		w.releaseHeld(state, true)
 		delete(w.sessions, record.SessionID)
 	}
 }
@@ -313,6 +320,11 @@ func (w *worker) finishQuery(state *sessionState, resultCount int) {
 			w.classifyRecord(state, record, &parsed.statements[i], 0)
 		}
 	}
+	// Outside a block, the Query was its own implicit transaction, which a
+	// failed statement rolled back.
+	if !state.isUnitExplicitBlock {
+		w.releaseHeld(state, records[len(records)-1].SQLSTATE.Failed())
+	}
 }
 
 func (w *worker) parse(sql string, state *sessionState, record model.StatementRecord) parsedSQL {
@@ -327,6 +339,28 @@ func (w *worker) parse(sql string, state *sessionState, record model.StatementRe
 	return parsed
 }
 
+// describeShape gives the results store a shape's normalized SQL the first
+// time this classifier sees the shape. The set of described shapes is
+// bounded like the store's shapes: past maxDescribedShapes, new shapes are
+// still passed on, and the store ignores those it already has.
+func (c *Classifier) describeShape(shape, sql string) {
+	if shape == "" || sql == "" {
+		return
+	}
+	if _, isDescribed := c.describedShapes.Load(shape); isDescribed {
+		return
+	}
+	if c.describedCount.Load() < maxDescribedShapes {
+		if _, wasDescribed := c.describedShapes.LoadOrStore(shape, struct{}{}); !wasDescribed {
+			c.describedCount.Add(1)
+		}
+	}
+	c.outcomes.DescribeShape(shape, sql)
+}
+
+// maxDescribedShapes bounds the classifier's memory of described shapes.
+const maxDescribedShapes = 100_000
+
 // decision is the classifier's answer for one statement.
 type decision struct {
 	shape  string
@@ -339,19 +373,83 @@ type decision struct {
 // a reason the caller decided, such as split_mismatch.
 func (w *worker) classifyRecord(state *sessionState, record model.StatementRecord, statement *parsedStatement, forced outcome.Reason) {
 	snapshot := w.classifier.snapshots()
+	if state.hasUnit && record.UnitID != state.unitID {
+		// The unit ended without a statement the classifier saw end it.
+		w.releaseHeld(state, false)
+	}
 	state.startUnit(record, snapshot)
 	result := statementResult{isUnknown: true}
 	decided := w.decide(state, record, snapshot, statement, forced, &result)
-	if decided.reason == 0 {
-		w.submit(state, record, snapshot, decided)
-	} else {
+	switch {
+	case decided.reason != 0:
 		w.classifier.outcomes.Outcome(decided.shape, decided.kind, decided.reason.Outcome(), decided.reason)
+	case state.isHoldable(record):
+		w.hold(state, record, w.buildJob(state, record, snapshot, decided), decided.shape, result.readTables)
+	default:
+		w.classifier.jobs.Submit(w.buildJob(state, record, snapshot, decided))
 	}
 	if record.Reason != 0 && record.SQL == "" {
 		state.applyStub(record)
 		return
 	}
+	state.noteWrites(record, result)
 	state.applyStatement(record, result, w.classifier.lists)
+	if result.effect != nil && result.effect.kind == effectEnd {
+		w.releaseHeld(state, isRollback(record))
+	}
+}
+
+// isRollback reports whether a transaction-ending statement rolled its
+// transaction back: ROLLBACK, a COMMIT of a failed transaction (tagged
+// ROLLBACK), or a statement that failed.
+func isRollback(record model.StatementRecord) bool {
+	return record.SQLSTATE.Failed() || strings.EqualFold(record.CommandTag, "ROLLBACK")
+}
+
+// maxHeldPerSession bounds one session's held reads, next to the global
+// bound the in-flight byte limit gives.
+const maxHeldPerSession = 1024
+
+// hold keeps a prefix read's job until its unit ends. Its cost counts
+// against classify.max_inflight_bytes; past that bound, or past
+// maxHeldPerSession, the read is dropped with hold_full.
+func (w *worker) hold(state *sessionState, record model.StatementRecord, job model.Job, shape string, tables []uint32) {
+	cost := recordCost(record)
+	if len(state.heldReads) >= maxHeldPerSession || w.classifier.inflight.Add(cost) > w.classifier.config.MaxInflightBytes {
+		if len(state.heldReads) < maxHeldPerSession {
+			w.classifier.inflight.Add(-cost)
+		}
+		w.classifier.outcomes.Outcome(shape, outcome.Eligible, outcome.Dropped, outcome.HoldFull)
+		return
+	}
+	state.heldReads = append(state.heldReads, heldRead{job: job, shape: shape, tables: tables, cost: cost})
+}
+
+// releaseHeld ends the unit's held reads. After a rollback nothing the
+// unit wrote reaches the shadow, so every read is submitted; otherwise a
+// read is skipped with own_write if the unit wrote a table it depends on.
+// The unit's write set is cleared.
+func (w *worker) releaseHeld(state *sessionState, isRolledBack bool) {
+	for _, held := range state.heldReads {
+		w.classifier.inflight.Add(-held.cost)
+		if !isRolledBack && state.hasWrittenAny(held.tables) {
+			w.classifier.outcomes.Outcome(held.shape, outcome.Eligible, outcome.Skipped, outcome.OwnWrite)
+			continue
+		}
+		held.job.Created = w.classifier.clock.Now()
+		w.classifier.jobs.Submit(held.job)
+	}
+	state.heldReads = nil
+	state.clearUnitWrites()
+}
+
+// dropHeld counts the session's held reads as dropped with drain.
+func (w *worker) dropHeld(state *sessionState) {
+	for _, held := range state.heldReads {
+		w.classifier.inflight.Add(-held.cost)
+		w.classifier.outcomes.Outcome(held.shape, outcome.Eligible, outcome.Dropped, outcome.Drain)
+	}
+	state.heldReads = nil
 }
 
 // decide applies the checks in the order item 37 gives: session reasons,
@@ -385,6 +483,7 @@ func (w *worker) decide(state *sessionState, record model.StatementRecord, snaps
 	shape := ""
 	if statement != nil {
 		shape = statement.fingerprint
+		w.classifier.describeShape(shape, statement.normalized)
 	}
 	if snapshot == nil {
 		result.canWrite = true
@@ -406,6 +505,7 @@ func (w *worker) decide(state *sessionState, record model.StatementRecord, snaps
 	path := state.searchPath(values)
 	analyzed := w.analyze(statement, state, snapshot, path)
 	result.canWrite = analyzed.canWrite
+	result.readTables, result.writeTargets, result.isWriteKnown = analyzed.readTables, analyzed.writeTargets, analyzed.isWriteKnown
 	notEligible := func(reason outcome.Reason) decision {
 		return decision{shape: shape, kind: outcome.NotEligible, reason: reason}
 	}
@@ -509,8 +609,8 @@ func hasBinaryCustomType(record model.StatementRecord, snapshot *catalog.Snapsho
 	return false
 }
 
-// submit builds the shadow job for a statement that passed every rule.
-func (w *worker) submit(state *sessionState, record model.StatementRecord, snapshot *catalog.Snapshot, decided decision) {
+// buildJob builds the shadow job for a statement that passed every rule.
+func (w *worker) buildJob(state *sessionState, record model.StatementRecord, snapshot *catalog.Snapshot, decided decision) model.Job {
 	values := state.settings(record, snapshot, w.classifier.lists)
 	sql := record.SQL
 	if record.QueryIndex >= 0 {
@@ -526,7 +626,7 @@ func (w *worker) submit(state *sessionState, record model.StatementRecord, snaps
 	if p0.Digest.Columns == nil {
 		p0.Digest.Columns = record.Columns
 	}
-	w.classifier.jobs.Submit(model.Job{
+	return model.Job{
 		ID:        w.classifier.nextJobID.Add(1),
 		SessionID: record.SessionID,
 		Query: model.Query{
@@ -536,5 +636,5 @@ func (w *worker) submit(state *sessionState, record model.StatementRecord, snaps
 		},
 		P0:      p0,
 		Created: w.classifier.clock.Now(),
-	})
+	}
 }

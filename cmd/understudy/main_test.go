@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,8 +13,6 @@ import (
 
 	"github.com/hrbn/understudy/internal/catalog"
 	"github.com/hrbn/understudy/internal/lifecycle"
-	"github.com/hrbn/understudy/internal/model"
-	"github.com/hrbn/understudy/internal/outcome"
 	"github.com/hrbn/understudy/internal/wal"
 )
 
@@ -44,24 +44,6 @@ func TestStartupFailuresExitOne(t *testing.T) {
 	}
 }
 
-func TestUnverifiedCandidates(t *testing.T) {
-	recorder := &classRecorder{}
-	unverifiedCandidates{outcomes: recorder}.Offer(model.Candidate{Query: model.Query{Shape: "shape"}})
-	if len(recorder.classes) != 1 || recorder.classes[0] != outcome.UnverifiedBudget {
-		t.Errorf("classes = %v, want [unverified_budget]", recorder.classes)
-	}
-}
-
-type classRecorder struct {
-	classes []outcome.Class
-}
-
-func (r *classRecorder) Seen()                                                         {}
-func (r *classRecorder) Outcome(string, outcome.Kind, outcome.Outcome, outcome.Reason) {}
-func (r *classRecorder) Class(_ string, class outcome.Class, _ *model.Example) {
-	r.classes = append(r.classes, class)
-}
-
 func TestProgressWaitsForTheShadowCatalog(t *testing.T) {
 	var snapshot *catalog.Snapshot
 	progress := &lazySubscriptionProgress{
@@ -84,4 +66,57 @@ type valueQuerier struct {
 
 func (q valueQuerier) QueryValue(context.Context, string, ...string) (string, bool, error) {
 	return q.value, true, nil
+}
+
+func TestHealthcheckMode(t *testing.T) {
+	statusByPath := map[string]int{"/readyz": http.StatusOK, "/notready": http.StatusServiceUnavailable}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(statusByPath[request.URL.Path])
+	}))
+	defer server.Close()
+	for _, test := range []struct {
+		url  string
+		want int
+	}{
+		{server.URL + "/readyz", 0},
+		{server.URL + "/notready", 1},
+		{"http://127.0.0.1:1/readyz", 1},
+	} {
+		var output bytes.Buffer
+		if code := run([]string{"-healthcheck", test.url}, &output); code != test.want {
+			t.Errorf("%s: exit code %d, want %d (%s)", test.url, code, test.want, output.String())
+		}
+	}
+}
+
+// -markdown renders a JSON report's Markdown beside it, matching what the
+// run wrote.
+func TestMarkdownMode(t *testing.T) {
+	golden := filepath.Join("..", "..", "internal", "report", "testdata")
+	source, err := os.ReadFile(filepath.Join(golden, "report.golden.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonPath := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(jsonPath, source, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if code := run([]string{"-markdown", jsonPath}, &output); code != 0 {
+		t.Fatalf("exit code %d: %s", code, output.String())
+	}
+	got, err := os.ReadFile(strings.TrimSuffix(jsonPath, ".json") + ".md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(filepath.Join(golden, "report.golden.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Error("the Markdown rendered from the golden JSON differs from the golden Markdown")
+	}
+	if code := run([]string{"-markdown", filepath.Join(t.TempDir(), "report.txt")}, &output); code != 1 {
+		t.Errorf("a non-JSON path gave exit code %d, want 1", code)
+	}
 }

@@ -2,9 +2,11 @@ package results
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
@@ -176,6 +178,20 @@ func TestWarmupCountsAreKeptSeparately(t *testing.T) {
 	}
 }
 
+func TestWarmupClassesAreKeptSeparately(t *testing.T) {
+	store, clock, _ := newTestStore(Config{WarmupEnds: start.Add(time.Minute), ExamplesPerClass: 3, MaxExampleBytes: 1 << 20})
+	store.Class("ab", outcome.Value, &model.Example{})
+	clock.Advance(time.Minute)
+	store.Class("ab", outcome.Match, nil)
+	shape := store.Summary().Shapes[0]
+	if shape.WarmupClasses[outcome.Value] != 1 || shape.Classes[outcome.Value] != 0 || shape.Classes[outcome.Match] != 1 {
+		t.Fatalf("warm-up classes %v, classes %v", shape.WarmupClasses, shape.Classes)
+	}
+	if len(shape.Examples[outcome.Value]) != 0 {
+		t.Fatal("a warm-up class kept an example")
+	}
+}
+
 func TestRunHealth(t *testing.T) {
 	store, _, _ := newTestStore(Config{})
 	store.AddWarning("synchronous_standby_names is set")
@@ -185,5 +201,75 @@ func TestRunHealth(t *testing.T) {
 	summary := store.Summary()
 	if len(summary.Warnings) != 1 || !summary.HasSubscriptionError {
 		t.Fatalf("warnings %v, subscription error %v; want one warning and a kept error", summary.Warnings, summary.HasSubscriptionError)
+	}
+}
+
+func TestDescribeShapeKeepsTheFirstSQL(t *testing.T) {
+	store, _, _ := newTestStore(Config{MaxShapes: 1})
+	store.DescribeShape("ab", "SELECT * FROM accounts WHERE id = $1")
+	store.DescribeShape("ab", "SELECT 2")
+	store.DescribeShape("cd", "SELECT * FROM orders")
+	store.DescribeShape("", "SELECT 3")
+	shapes := store.Summary().Shapes
+	sqlByShape := map[string]string{}
+	for _, shape := range shapes {
+		sqlByShape[shape.Fingerprint] = shape.SQL
+	}
+	if sqlByShape["ab"] != "SELECT * FROM accounts WHERE id = $1" {
+		t.Errorf("ab's SQL = %q, want the first one given", sqlByShape["ab"])
+	}
+	if sqlByShape[OtherShape] != "" {
+		t.Errorf("the other shape took a shape's SQL: %q", sqlByShape[OtherShape])
+	}
+	if _, found := sqlByShape[UnknownShape]; found {
+		t.Error("an empty fingerprint created the unknown shape")
+	}
+}
+
+func TestDescribeShapeCutsLongSQLOnACharacterBoundary(t *testing.T) {
+	store, _, _ := newTestStore(Config{})
+	long := "SELECT '" + strings.Repeat("é", maxShapeSQLBytes) + "'"
+	store.DescribeShape("ab", long)
+	sql := store.Summary().Shapes[0].SQL
+	if !utf8.ValidString(sql) {
+		t.Fatal("the cut split a character")
+	}
+	if len(sql) > maxShapeSQLBytes+len("…") || !strings.HasSuffix(sql, "…") {
+		t.Fatalf("cut SQL is %d bytes, ends %q", len(sql), sql[len(sql)-4:])
+	}
+}
+
+func TestLatencyExcludesTheWarmup(t *testing.T) {
+	store, clock, _ := newTestStore(Config{WarmupEnds: start.Add(time.Minute)})
+	store.ObserveLatency(time.Second, time.Second)
+	clock.Advance(time.Minute)
+	store.ObserveLatency(150*time.Microsecond, 3*time.Millisecond)
+	store.ObserveLatency(100*time.Microsecond, 20*time.Second)
+	summary := store.Summary()
+	if summary.PrimaryLatency.Total() != 2 || summary.ShadowLatency.Total() != 2 {
+		t.Fatalf("totals %d and %d, want 2 each", summary.PrimaryLatency.Total(), summary.ShadowLatency.Total())
+	}
+	if summary.PrimaryLatency.Counts[0] != 1 || summary.PrimaryLatency.Counts[1] != 1 {
+		t.Errorf("primary counts %v: want 100 µs in the first bucket and 150 µs in the second", summary.PrimaryLatency.Counts)
+	}
+	if last := summary.ShadowLatency.Counts[len(summary.ShadowLatency.Counts)-1]; last != 1 {
+		t.Errorf("20 s went to bucket counts %v, want the overflow bucket", summary.ShadowLatency.Counts)
+	}
+}
+
+func TestHistogramQuantile(t *testing.T) {
+	histogram := NewHistogram()
+	if _, hasValue := histogram.Quantile(0.5); hasValue {
+		t.Fatal("an empty histogram has a quantile")
+	}
+	for range 99 {
+		histogram.Observe(time.Millisecond)
+	}
+	histogram.Observe(time.Hour)
+	if median, _ := histogram.Quantile(0.5); median != 1600*time.Microsecond {
+		t.Errorf("median = %v, want the 1.6 ms bound", median)
+	}
+	if _, hasValue := histogram.Quantile(1); hasValue {
+		t.Error("the maximum is past every bound, so it has no bound to report")
 	}
 }

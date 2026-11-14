@@ -1,0 +1,4 @@
+.git
+deploy/compose/certs
+deploy/compose/reports
+bench/out

@@ -24,7 +24,9 @@ type Sample struct {
 // SamplerConfig holds the sampler's settings.
 type SamplerConfig struct {
 	// Interval is the shortest time between two samples taken on demand
-	// (wal.sample_interval).
+	// (wal.sample_interval), so the sampler queries the primary at most
+	// once per Interval while jobs wait, and about once per job when jobs
+	// arrive more slowly.
 	Interval time.Duration
 	// IdleInterval is the time between samples when nobody is waiting
 	// (wal.idle_sample_interval), so lag stays current.
@@ -65,13 +67,14 @@ func NewSampler(reader InsertPositionReader, clock model.Clock, charger model.Ch
 	if config.History <= 0 {
 		config.History = 1024
 	}
-	return &Sampler{
+	sampler := &Sampler{
 		reader:  reader,
 		clock:   clock,
 		charger: charger,
 		config:  config,
 		wake:    make(chan struct{}, 1),
 	}
+	return sampler
 }
 
 // OnIdleSample sets a function called after each sample taken while nobody
@@ -151,8 +154,9 @@ func (s *Sampler) hasWaiters() bool {
 func (s *Sampler) sample(ctx context.Context, isIdle bool) time.Time {
 	started := s.clock.Now()
 	lsn, err := s.reader.CurrentInsertLSN(ctx)
+	cost := s.clock.Now().Sub(started)
 	if s.charger != nil {
-		s.charger.Charge("sampler", s.clock.Now().Sub(started))
+		s.charger.Charge("sampler", cost)
 	}
 
 	s.mu.Lock()

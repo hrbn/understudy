@@ -1,0 +1,22 @@
+# The milestone 3 benchmark adds a Postgres 19 shadow (design item 86).
+# bench/run.sh layers this file on bench/docker-compose.yml when
+# BENCH_SHADOW=1, then creates the publication, the proxy's roles and the
+# subscription. The shadow has no TLS; the proxy reaches it on localhost.
+services:
+  shadow:
+    image: postgres:19
+    environment:
+      POSTGRES_PASSWORD: bench
+      POSTGRES_DB: bench
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=512MB
+    ports:
+      - "127.0.0.1:${BENCH_SHADOW_PORT:-55433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d bench"]
+      interval: 1s
+      retries: 60

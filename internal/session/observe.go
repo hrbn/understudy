@@ -63,8 +63,10 @@ type observer struct {
 	transaction transactionTracker
 	settings    settingsTracker
 	result      resultProgress
-	lastReply   time.Time
-	dataRow     pgproto3.DataRow
+	// lastFinish is when the primary last finished a piece of work: a
+	// statement's completion, error or suspension, or a ReadyForQuery.
+	lastFinish time.Time
+	dataRow    pgproto3.DataRow
 }
 
 func newObserver(logger *slog.Logger, emitter recordEmitter, canonicalMaxValueBytes int) *observer {
@@ -285,7 +287,9 @@ func (o *observer) observeBackend(message wire.Message) {
 		} else {
 			o.observeReady(message)
 		}
-		o.lastReply = o.now()
+		if isFinish(message.Type) {
+			o.lastFinish = o.now()
+		}
 	}
 }
 
@@ -298,7 +302,7 @@ func (o *observer) observeStartup(message wire.Message) {
 			o.transaction.ready(message.Body()[0])
 		}
 		o.phase = phaseReady
-		o.lastReply = o.now()
+		o.lastFinish = o.now()
 	}
 }
 
@@ -577,12 +581,28 @@ func (o *observer) beginResult(head *request, columns []model.Column) {
 }
 
 // statementStart estimates when the server started a statement: when its
-// request was sent, or when the server last replied, whichever is later.
+// request was sent, or when the server last finished something, whichever
+// is later. Other replies don't count: the server buffers ParseComplete,
+// BindComplete and RowDescription until a Sync or a full buffer, so they
+// arrive with the rows, after the work. In a pipeline flushed at once, the
+// first statement gets the batch's server time and the rest about none, so
+// the sum is right even though the split isn't.
 func (o *observer) statementStart(head *request) time.Time {
-	if o.lastReply.After(head.sentAt) {
-		return o.lastReply
+	if o.lastFinish.After(head.sentAt) {
+		return o.lastFinish
 	}
 	return head.sentAt
+}
+
+// isFinish reports whether a backend message ends a piece of server work:
+// CommandComplete, EmptyQueryResponse, ErrorResponse, PortalSuspended or
+// ReadyForQuery.
+func isFinish(messageType byte) bool {
+	switch messageType {
+	case 'C', 'I', 'E', 's', 'Z':
+		return true
+	}
+	return false
 }
 
 // finishResult fills the result fields of a record and resets the result.
@@ -620,6 +640,14 @@ func (o *observer) completeExecute(head *request, tag, code string, isSuspended 
 		record.IsPortalSuspended = bound.isSuspended
 		if bound.isLarge {
 			record.Reason = outcome.LargeMessage
+		}
+		// A result with no rows sends no DataRow, so it starts here, from
+		// the portal's description. A portal described with NoData has no
+		// columns and returns no result.
+		if !o.result.isActive && code == "" {
+			if columns := bound.resultColumns(); columns != nil {
+				o.beginResult(head, columns)
+			}
 		}
 	}
 	o.finishResult(&record, head)

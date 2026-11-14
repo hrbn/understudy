@@ -1,0 +1,7 @@
+# Scrapes the proxy's admin port for the demo dashboard.
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: understudy
+    static_configs:
+      - targets: ["proxy:9187"]

@@ -3,9 +3,6 @@ package telemetry
 import (
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestMetricNamesUsePrefix(t *testing.T) {
@@ -28,15 +25,5 @@ func TestMetricNamesUsePrefix(t *testing.T) {
 	}
 	if ours == 0 {
 		t.Fatal("no understudy metrics gathered")
-	}
-}
-
-func TestUsageChargerCountsUsedTime(t *testing.T) {
-	metrics := NewMetrics()
-	charger := UsageCharger{Metrics: metrics}
-	charger.Charge("sampler", 250*time.Millisecond)
-	charger.Charge("catalog", 250*time.Millisecond)
-	if got := testutil.ToFloat64(metrics.BudgetSeconds.WithLabelValues("used")); got != 0.5 {
-		t.Fatalf("budget used = %v, want 0.5", got)
 	}
 }

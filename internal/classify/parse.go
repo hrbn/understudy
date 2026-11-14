@@ -65,8 +65,9 @@ type parsedStatement struct {
 	text        string
 	tree        *pg_query.Node
 	fingerprint string
-	// normalized is the statement with literals masked, for logs; empty if
-	// normalization failed.
+	// normalized is the statement with literals masked, for logs and the
+	// report; empty if normalization failed or the session has
+	// standard_conforming_strings off.
 	normalized string
 	effect     statementEffect
 }
@@ -99,8 +100,13 @@ func parseSQL(sql string, isNonStandardStrings bool) parsedSQL {
 		if fingerprint, err := pg_query.Fingerprint(text, options, pg_query.FingerprintDefault); err == nil {
 			statement.fingerprint = fingerprint
 		}
-		if normalized, err := pg_query.Normalize(text); err == nil {
-			statement.normalized = normalized
+		// Normalize always lexes with standard_conforming_strings on, so for
+		// a session with it off it could leave part of a backslash-escaped
+		// literal unmasked. Such statements keep no normalized text.
+		if !isNonStandardStrings {
+			if normalized, err := pg_query.Normalize(text); err == nil {
+				statement.normalized = normalized
+			}
 		}
 		statement.effect = effectOf(raw.Stmt, text)
 		parsed.statements = append(parsed.statements, statement)

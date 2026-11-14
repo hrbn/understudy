@@ -1,6 +1,7 @@
 package classify
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/hrbn/understudy/internal/catalog"
@@ -95,5 +96,22 @@ func TestNonStandardStrings(t *testing.T) {
 	}
 	if parsed := parseSQL(sql, false); !parsed.isRejected && len(parsed.statements) == 1 {
 		t.Error("standard parse saw one statement")
+	}
+}
+
+func TestNormalizedTextMasksLiterals(t *testing.T) {
+	parsed := parseSQL("SELECT name FROM accounts WHERE id = 42 AND name = 'alice'", false)
+	if len(parsed.statements) != 1 {
+		t.Fatalf("statements = %d", len(parsed.statements))
+	}
+	normalized := parsed.statements[0].normalized
+	if strings.Contains(normalized, "42") || strings.Contains(normalized, "alice") {
+		t.Errorf("normalized = %q still holds a literal", normalized)
+	}
+	// Normalize can't lex with standard_conforming_strings off, so a
+	// non-standard statement keeps no text rather than risk a half-masked
+	// literal.
+	if parsed := parseSQL(`SELECT 'it\'s' FROM accounts`, true); parsed.statements[0].normalized != "" {
+		t.Errorf("non-standard statement normalized to %q, want empty", parsed.statements[0].normalized)
 	}
 }
