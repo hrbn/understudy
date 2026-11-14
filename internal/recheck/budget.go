@@ -39,9 +39,11 @@ type BudgetMetrics struct {
 // TimeBudget is the token bucket from the design (Budget and scheduling). It
 // earns Fraction of every client statement's primary duration, holds at
 // most one Window of earnings, and pays for the rechecks' primary reads.
-// A read is charged what it took, which can exceed the balance it was
-// admitted with, so the balance can go negative, and nothing is admitted
-// while it is. The sampler's and the catalog's queries aren't charged here:
+// Reserve takes a read's whole timeout from the balance before the read
+// starts, so rechecks running at once can't spend the same earnings, and
+// Settle refunds what the read didn't use. A read that overruns its
+// timeout (the cancel takes a moment to land) can leave the balance
+// negative, and nothing is admitted while it is. The sampler's and the catalog's queries aren't charged here:
 // telemetry.Overhead counts them, and the report states them apart.
 //
 // ObservePrimary is on the hot path: it's one atomic add. Run folds the
@@ -102,38 +104,52 @@ func (b *TimeBudget) ObservePrimary(d time.Duration) {
 	}
 }
 
-// TryAcquire reports whether the balance covers estimate. It doesn't
-// reserve anything: Charge pays for what the read actually took.
-func (b *TimeBudget) TryAcquire(estimate time.Duration) bool {
+// Admits reports whether Reserve would admit a read estimated to take
+// estimate: the balance covers both estimate and MinTimeout. The scheduler
+// asks before it takes a candidate out of line, so a candidate the budget
+// can't pay for yet keeps waiting.
+func (b *TimeBudget) Admits(estimate time.Duration) bool {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 	b.foldLocked()
-	return b.balance >= 0 && b.balance >= float64(max(estimate, 0))
+	return b.admitsLocked(estimate)
 }
 
-// Timeout returns a confirming read's statement_timeout: TimeoutFactor
-// times p0Duration, capped at MaxTimeout and at the balance, and raised to
-// MinTimeout when the P0 term is shorter. It returns false when the balance
-// is below MinTimeout.
-func (b *TimeBudget) Timeout(p0Duration time.Duration) (time.Duration, bool) {
+func (b *TimeBudget) admitsLocked(estimate time.Duration) bool {
+	return b.balance >= float64(max(estimate, b.config.MinTimeout, 0))
+}
+
+// Reserve admits a confirming read whose P0 took p0Duration and takes its
+// statement_timeout from the balance. The timeout is TimeoutFactor times
+// p0Duration, raised to MinTimeout and capped at MaxTimeout and at the
+// balance. It returns false, reserving nothing, when Admits would.
+func (b *TimeBudget) Reserve(p0Duration time.Duration) (timeout time.Duration, isAdmitted bool) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 	b.foldLocked()
-	if b.balance < float64(b.config.MinTimeout) {
+	if !b.admitsLocked(p0Duration) {
 		return 0, false
 	}
-	timeout := min(time.Duration(b.config.TimeoutFactor)*p0Duration, b.config.MaxTimeout)
+	timeout = min(time.Duration(b.config.TimeoutFactor)*p0Duration, b.config.MaxTimeout)
 	timeout = max(timeout, b.config.MinTimeout)
-	return min(timeout, time.Duration(b.balance)), true
+	timeout = min(timeout, time.Duration(b.balance))
+	b.balance -= float64(timeout)
+	return timeout, true
 }
 
-// Charge subtracts what a confirming read took.
-func (b *TimeBudget) Charge(actual time.Duration) {
-	b.spend(actual)
+// Settle ends a reservation: it returns reserved to the balance and charges
+// what the read took.
+func (b *TimeBudget) Settle(reserved, actual time.Duration) {
+	actual = max(actual, 0)
+	b.mutex.Lock()
+	b.foldLocked()
+	b.balance += float64(max(reserved, 0)) - float64(actual)
+	b.mutex.Unlock()
+	b.recordSpent(actual)
 }
 
 // Available returns the balance, which is negative while the budget is in
-// debt. The scheduler reads it to decide when to start the next recheck.
+// debt.
 func (b *TimeBudget) Available() time.Duration {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
@@ -147,14 +163,10 @@ func (b *TimeBudget) Totals() (client, rechecks time.Duration) {
 	return time.Duration(b.observed.Load()), time.Duration(b.spent.Load())
 }
 
-func (b *TimeBudget) spend(d time.Duration) {
+func (b *TimeBudget) recordSpent(d time.Duration) {
 	if d <= 0 {
 		return
 	}
-	b.mutex.Lock()
-	b.foldLocked()
-	b.balance -= float64(d)
-	b.mutex.Unlock()
 	b.spent.Add(int64(d))
 	if b.metrics.Used != nil {
 		b.metrics.Used.Add(d.Seconds())

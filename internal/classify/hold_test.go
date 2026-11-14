@@ -28,6 +28,10 @@ func TestHeldReadsAndOwnWrites(t *testing.T) {
 		{"through a view", []string{"SELECT id FROM account_totals"}, []string{"DELETE FROM ledger_entries"}, "COMMIT", []string{"own_write"}},
 		{"to a partition of the read's table", []string{"SELECT id FROM events"}, []string{"DELETE FROM events_a"}, "COMMIT", []string{"own_write"}},
 		{"to the parent of the read's partition", []string{"SELECT id FROM events_a"}, []string{"DELETE FROM events"}, "COMMIT", []string{"own_write"}},
+		{"truncate of another table", []string{readAccounts}, []string{"TRUNCATE audit_log"}, "COMMIT", []string{"shadowed"}},
+		// CASCADE also truncates tables with foreign keys to audit_log, which
+		// the catalog doesn't list.
+		{"truncate cascade of another table", []string{readAccounts}, []string{"TRUNCATE audit_log CASCADE"}, "COMMIT", []string{"own_write"}},
 		{"a write the classifier can't follow", []string{readAccounts}, []string{"CALL refresh_everything()"}, "COMMIT", []string{"own_write"}},
 		{"a data-modifying CTE", []string{readAccounts}, []string{"WITH gone AS (DELETE FROM accounts RETURNING id) INSERT INTO audit_log SELECT id FROM gone"}, "COMMIT", []string{"own_write"}},
 		{"a read of no table", []string{"SELECT 1"}, []string{"CALL refresh_everything()"}, "COMMIT", []string{"shadowed"}},

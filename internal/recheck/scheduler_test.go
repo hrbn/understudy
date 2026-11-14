@@ -16,15 +16,16 @@ import (
 
 // scriptedRunner records the candidates it rechecks. resolutionFor decides
 // each result; when isBlocking is set, a recheck waits for release or for
-// its context.
+// its context, and with isIgnoringCancel set only for release.
 type scriptedRunner struct {
-	mutex         sync.Mutex
-	rechecked     []model.Candidate
-	resolutionFor func(model.Candidate) Resolution
-	isBlocking    bool
-	release       chan struct{}
-	running       atomic.Int32
-	mostRunning   atomic.Int32
+	mutex            sync.Mutex
+	rechecked        []model.Candidate
+	resolutionFor    func(model.Candidate) Resolution
+	isBlocking       bool
+	isIgnoringCancel bool
+	release          chan struct{}
+	running          atomic.Int32
+	mostRunning      atomic.Int32
 }
 
 func newScriptedRunner() *scriptedRunner {
@@ -44,7 +45,9 @@ func (r *scriptedRunner) Run(ctx context.Context, candidate model.Candidate) Res
 			break
 		}
 	}
-	if r.isBlocking {
+	if r.isBlocking && r.isIgnoringCancel {
+		<-r.release
+	} else if r.isBlocking {
 		select {
 		case <-r.release:
 		case <-ctx.Done():
@@ -70,7 +73,9 @@ func (r *scriptedRunner) recheckedSQL() []string {
 // settableBalance is a budget balance the test sets directly.
 type settableBalance struct{ available atomic.Int64 }
 
-func (b *settableBalance) Available() time.Duration { return time.Duration(b.available.Load()) }
+func (b *settableBalance) Admits(estimate time.Duration) bool {
+	return time.Duration(b.available.Load()) >= max(estimate, 0)
+}
 
 func (b *settableBalance) set(available time.Duration) { b.available.Store(int64(available)) }
 
@@ -405,5 +410,110 @@ func TestSchedulerStopEndsEverythingItHolds(t *testing.T) {
 	}
 	if got := len(fixture.runner.recheckedSQL()); got != 1 {
 		t.Fatalf("rechecks = %d, want 1", got)
+	}
+}
+
+// A recheck that hasn't returned by Stop's deadline is recorded as
+// unresolved before Stop returns, so the final report counts it; its
+// result, when it comes, is dropped.
+func TestSchedulerStopRecordsRechecksStillRunningAtTheDeadline(t *testing.T) {
+	fixture := newSchedulerFixture(t, SchedulerConfig{})
+	fixture.runner.isBlocking, fixture.runner.isIgnoringCancel = true, true
+	fixture.scheduler.Offer(waitingFor("stuck", "stuck", time.Millisecond))
+	fixture.scheduler.Start(t.Context())
+	waitUntil(t, "the recheck runs", func() bool { return fixture.runner.running.Load() == 1 })
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := fixture.scheduler.Stop(stopCtx); err == nil {
+		t.Fatal("Stop returned no error while a recheck was still running")
+	}
+	if got := fixture.classCount(outcome.Unresolved); got != 1 {
+		t.Fatalf("unresolved = %d when Stop returned, want 1 for the recheck still running", got)
+	}
+	fixture.runner.release <- struct{}{}
+	waitUntil(t, "the recheck returns", func() bool { return fixture.runner.running.Load() == 0 })
+	time.Sleep(10 * time.Millisecond)
+	if got := len(fixture.outcomes.Classes()); got != 1 {
+		t.Fatalf("endings = %d, want 1: the late result must be dropped", got)
+	}
+}
+
+// While every worker is busy, waiting candidates stay in line: a newer one
+// replaces the waiting one, and one that waits too long expires.
+func TestSchedulerKeepsCandidatesInLineWhileWorkersAreBusy(t *testing.T) {
+	fixture := newSchedulerFixture(t, SchedulerConfig{MaxWait: time.Second})
+	fixture.runner.isBlocking = true
+	fixture.scheduler.Offer(waitingFor("busy", "busy", time.Millisecond))
+	fixture.start(t)
+	waitUntil(t, "the first recheck runs", func() bool { return fixture.runner.running.Load() == 1 })
+
+	fixture.scheduler.Offer(waitingFor("b", "b first", time.Millisecond))
+	fixture.scheduler.Offer(waitingFor("b", "b second", time.Millisecond))
+	if got := fixture.classCount(outcome.UnverifiedBudget); got != 1 {
+		t.Fatalf("replaced = %d, want 1: the waiting candidate must still be in line", got)
+	}
+	for range 11 {
+		waitForTimer(t, fixture.clock)
+		fixture.clock.Advance(pollInterval)
+	}
+	waitUntil(t, "the waiting candidate expires", func() bool { return fixture.classCount(outcome.UnverifiedBudget) == 2 })
+	fixture.runner.release <- struct{}{}
+	waitUntil(t, "the first recheck ends", func() bool { return fixture.classCount(outcome.NotReproduced) == 1 })
+	if got := fixture.runner.recheckedSQL(); fmt.Sprint(got) != "[busy]" {
+		t.Fatalf("rechecked %v, want only [busy]", got)
+	}
+}
+
+// When a recheck confirms a mismatch, a candidate of the same shape
+// waiting for a worker ends shape-failing instead of being rechecked.
+func TestSchedulerEndsTheWaitingCandidateOfAShapeThatStartsFailing(t *testing.T) {
+	fixture := newSchedulerFixture(t, SchedulerConfig{})
+	fixture.runner.isBlocking = true
+	fixture.runner.resolutionFor = func(model.Candidate) Resolution {
+		return Resolution{Class: outcome.Value, Rounds: 1, Example: &model.Example{}}
+	}
+	fixture.scheduler.Offer(waitingFor("a", "a first", time.Millisecond))
+	fixture.start(t)
+	waitUntil(t, "the first recheck runs", func() bool { return fixture.runner.running.Load() == 1 })
+	fixture.scheduler.Offer(waitingFor("a", "a waiting", time.Millisecond))
+
+	fixture.runner.release <- struct{}{}
+	waitUntil(t, "the waiting candidate ends", func() bool { return fixture.classCount(outcome.UnverifiedShapeFailing) == 1 })
+	time.Sleep(10 * time.Millisecond)
+	if got := fixture.runner.recheckedSQL(); fmt.Sprint(got) != "[a first]" {
+		t.Fatalf("rechecked %v; the waiting candidate of a failing shape must not run", got)
+	}
+}
+
+// The scheduler keeps history only for shapes that have some, and at most
+// MaxShapeRecords of them.
+func TestSchedulerBoundsShapeHistory(t *testing.T) {
+	fixture := newSchedulerFixture(t, SchedulerConfig{MaxShapeRecords: 2})
+	var nextResolution atomic.Value
+	nextResolution.Store(Resolution{Class: outcome.NotReproduced, Rounds: 1})
+	fixture.runner.resolutionFor = func(model.Candidate) Resolution { return nextResolution.Load().(Resolution) }
+	fixture.start(t)
+	recheckAll := func(prefix string, count int) {
+		before := len(fixture.outcomes.Classes())
+		for i := range count {
+			fixture.scheduler.Offer(waitingFor(fmt.Sprintf("%s %d", prefix, i), prefix, time.Millisecond))
+		}
+		waitUntil(t, prefix+" ends", func() bool { return len(fixture.outcomes.Classes()) == before+count })
+	}
+	historyCount := func() int {
+		fixture.scheduler.mutex.Lock()
+		defer fixture.scheduler.mutex.Unlock()
+		return len(fixture.scheduler.recordByShape)
+	}
+
+	recheckAll("resolved", 5)
+	if got := historyCount(); got != 0 {
+		t.Fatalf("history kept for %d shapes with none to keep", got)
+	}
+	nextResolution.Store(Resolution{Class: outcome.Unresolved, Rounds: 3, IsDataStillChanging: true})
+	recheckAll("changing", 5)
+	if got := historyCount(); got != 2 {
+		t.Fatalf("history kept for %d shapes, want the bound of 2", got)
 	}
 }

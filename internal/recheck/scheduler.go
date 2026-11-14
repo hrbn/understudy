@@ -19,7 +19,9 @@ type Runner interface {
 
 // Balance is the part of the budget the scheduler reads.
 type Balance interface {
-	Available() time.Duration
+	// Admits reports whether the budget would admit a primary read
+	// estimated to take estimate.
+	Admits(estimate time.Duration) bool
 }
 
 // SchedulerConfig holds the recheck.* scheduling settings.
@@ -40,6 +42,11 @@ type SchedulerConfig struct {
 	// later candidates are still rechecked, and a confirmation after warm-up
 	// counts. Zero means no warm-up.
 	WarmupEnds time.Time
+	// MaxShapeRecords bounds the shapes whose recheck history the scheduler
+	// keeps (results.max_shapes). Past it, a new shape's history isn't
+	// kept, so it can't become Failing or Churning and its later candidates
+	// are still rechecked. Zero means no bound.
+	MaxShapeRecords int
 }
 
 // pollInterval is how often the scheduler looks at the balance while the
@@ -60,10 +67,14 @@ const (
 	shapeChurning
 )
 
+// shapeRecord is a shape's recheck history. A shape has one only while
+// it's Failing or Churning, or counting toward ChurnLimit.
 type shapeRecord struct {
 	state            shapeState
 	unresolvedInARow int
 }
+
+func (r *shapeRecord) isNeutral() bool { return r.state == shapeUnknown && r.unresolvedInARow == 0 }
 
 type waitingCandidate struct {
 	candidate model.Candidate
@@ -82,10 +93,11 @@ type classEnding struct {
 // Scheduler decides which candidate is rechecked next (Budget and
 // scheduling in the design). Each shape holds at most one waiting
 // candidate; a newer one replaces it and keeps its place in line. Shapes
-// wait in arrival order, and the head shape starts when the balance covers
-// its P0 duration, so a busy shape gets at most one recheck per turn
-// through the waiting shapes and an expensive shape isn't starved. It
-// implements model.CandidateSink.
+// wait in arrival order, and the head shape starts when a worker is free
+// and the budget admits its P0 duration, so a busy shape gets at most one
+// recheck per turn through the waiting shapes and an expensive shape isn't
+// starved. A candidate stays in line, where it can expire or be replaced,
+// until it starts. It implements model.CandidateSink.
 type Scheduler struct {
 	runner   Runner
 	balance  Balance
@@ -101,6 +113,12 @@ type Scheduler struct {
 	recordByShape  map[string]*shapeRecord
 	keptBytes      int
 	isStopped      bool
+	// shapeByFlight holds the rechecks running now. A recheck records its
+	// ending only if it's still here; Stop ends the ones left at its
+	// deadline and removes them.
+	shapeByFlight map[uint64]string
+	lastFlight    uint64
+	recording     sync.WaitGroup // endings claimed under mutex and not yet recorded
 
 	wake      chan struct{}
 	slots     chan struct{}
@@ -115,7 +133,8 @@ func NewScheduler(runner Runner, balance Balance, outcomes model.OutcomeSink, cl
 		runner: runner, balance: balance, outcomes: outcomes, clock: clock, config: config,
 		logger: logger, rechecks: rechecks,
 		waitingByShape: map[string]*waitingCandidate{}, recordByShape: map[string]*shapeRecord{},
-		wake: make(chan struct{}, 1), slots: make(chan struct{}, max(config.Concurrency, 1)),
+		shapeByFlight: map[uint64]string{}, wake: make(chan struct{}, 1),
+		slots: make(chan struct{}, max(config.Concurrency, 1)),
 	}
 }
 
@@ -124,13 +143,11 @@ func (s *Scheduler) Offer(candidate model.Candidate) {
 	shape := candidate.Query.Shape
 	var endings []classEnding
 	s.mutex.Lock()
-	switch record := s.recordLocked(shape); {
+	switch record := s.recordByShape[shape]; {
 	case s.isStopped:
 		endings = append(endings, classEnding{shape: shape, class: outcome.UnverifiedBudget})
-	case record.state == shapeFailing:
-		endings = append(endings, classEnding{shape: shape, class: outcome.UnverifiedShapeFailing})
-	case record.state == shapeChurning:
-		endings = append(endings, classEnding{shape: shape, class: outcome.UnverifiedChurning})
+	case record != nil && record.state != shapeUnknown:
+		endings = append(endings, classEnding{shape: shape, class: record.state.ending()})
 	default:
 		endings = s.queueLocked(candidate)
 	}
@@ -176,9 +193,12 @@ func (s *Scheduler) Start(ctx context.Context) {
 	s.running.Go(func() { s.loop(runCtx) })
 }
 
-// Stop cancels the rechecks in flight, which end as unresolved, waits for
-// them by ctx's deadline, and ends every waiting candidate as unverified
-// (budget). Candidates offered after Stop end the same way.
+// Stop cancels the rechecks in flight, which end as unresolved, and ends
+// every waiting candidate as unverified (budget). Candidates offered after
+// Stop end the same way. It waits for the rechecks by ctx's deadline; a
+// recheck still running then is recorded as unresolved, and its result is
+// dropped when it arrives. Every candidate has its ending recorded when
+// Stop returns.
 func (s *Scheduler) Stop(ctx context.Context) error {
 	s.mutex.Lock()
 	s.isStopped = true
@@ -196,6 +216,10 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	}
 	s.mutex.Lock()
 	var endings []classEnding
+	for flight, shape := range s.shapeByFlight {
+		endings = append(endings, classEnding{shape: shape, class: outcome.Unresolved})
+		delete(s.shapeByFlight, flight)
+	}
 	for _, shape := range s.line {
 		endings = append(endings, classEnding{shape: shape, class: outcome.UnverifiedBudget})
 		delete(s.waitingByShape, shape)
@@ -203,55 +227,84 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	s.line, s.keptBytes = nil, 0
 	s.mutex.Unlock()
 	s.record(endings)
+	s.recording.Wait()
 	return err
 }
 
 func (s *Scheduler) loop(ctx context.Context) {
 	for {
-		candidate, shouldWait := s.next()
+		if !s.acquireSlot(ctx) {
+			return
+		}
+		candidate, flight, shouldWait := s.next()
 		if shouldWait {
+			<-s.slots
 			if !s.sleep(ctx) {
 				return
 			}
 			continue
 		}
-		select {
-		case s.slots <- struct{}{}:
-		case <-ctx.Done():
-			s.endCancelled(candidate)
-			return
-		}
 		s.running.Go(func() {
 			defer func() { <-s.slots }()
-			s.recheck(ctx, candidate)
+			s.recheck(ctx, flight, candidate)
 		})
 	}
 }
 
+// acquireSlot waits for a free worker, expiring waiting candidates every
+// poll interval while every worker is busy. It returns false when ctx
+// ends.
+func (s *Scheduler) acquireSlot(ctx context.Context) bool {
+	for {
+		select {
+		case s.slots <- struct{}{}:
+			return true
+		default:
+		}
+		timer := s.clock.NewTimer(pollInterval)
+		select {
+		case s.slots <- struct{}{}:
+			timer.Stop()
+			return true
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C():
+			s.mutex.Lock()
+			endings := s.expireLocked()
+			s.mutex.Unlock()
+			s.record(endings)
+		}
+	}
+}
+
 // next expires old candidates and takes the head shape's candidate if the
-// balance covers its P0 duration. shouldWait is true when there's nothing
-// to start yet.
-func (s *Scheduler) next() (candidate model.Candidate, shouldWait bool) {
+// budget admits its P0 duration, registering it as in flight. shouldWait
+// is true when there's nothing to start yet.
+func (s *Scheduler) next() (candidate model.Candidate, flight uint64, shouldWait bool) {
 	s.mutex.Lock()
 	endings := s.expireLocked()
 	if len(s.line) == 0 {
 		s.mutex.Unlock()
 		s.record(endings)
-		return model.Candidate{}, true
+		return model.Candidate{}, 0, true
 	}
 	head := s.waitingByShape[s.line[0]]
-	available := s.balance.Available()
-	if available < 0 || available < head.candidate.P0.Duration {
+	if !s.balance.Admits(head.candidate.P0.Duration) {
 		s.mutex.Unlock()
 		s.record(endings)
-		return model.Candidate{}, true
+		return model.Candidate{}, 0, true
 	}
+	shape := head.candidate.Query.Shape
 	s.line = s.line[1:]
-	delete(s.waitingByShape, head.candidate.Query.Shape)
+	delete(s.waitingByShape, shape)
 	s.keptBytes -= head.bytes
+	s.lastFlight++
+	flight = s.lastFlight
+	s.shapeByFlight[flight] = shape
 	s.mutex.Unlock()
 	s.record(endings)
-	return head.candidate, false
+	return head.candidate, flight, false
 }
 
 // expireLocked ends candidates that have waited longer than MaxWait.
@@ -287,11 +340,35 @@ func (s *Scheduler) sleep(ctx context.Context) bool {
 	return true
 }
 
-func (s *Scheduler) recheck(ctx context.Context, candidate model.Candidate) {
+func (s *Scheduler) recheck(ctx context.Context, flight uint64, candidate model.Candidate) {
 	resolution := s.runner.Run(ctx, candidate)
 	shape := candidate.Query.Shape
 	s.mutex.Lock()
-	record := s.recordLocked(shape)
+	if _, isInFlight := s.shapeByFlight[flight]; !isInFlight {
+		s.mutex.Unlock() // Stop has already recorded it as unresolved
+		return
+	}
+	delete(s.shapeByFlight, flight)
+	endings := []classEnding{{shape: shape, class: resolution.Class, example: resolution.Example}}
+	endings = append(endings, s.updateRecordLocked(shape, resolution)...)
+	s.recording.Add(1)
+	s.mutex.Unlock()
+	defer s.recording.Done()
+	if resolution.Reason != "" {
+		s.logger.Debug("recheck ended", "shape", shape, "class", resolution.Class.String(),
+			"rounds", resolution.Rounds, "reason", resolution.Reason)
+	}
+	s.record(endings)
+}
+
+// updateRecordLocked adds a recheck's resolution to its shape's history.
+// When the shape becomes Failing or Churning, its waiting candidate ends
+// now, as later ones will, and is returned.
+func (s *Scheduler) updateRecordLocked(shape string, resolution Resolution) []classEnding {
+	record := s.recordByShape[shape]
+	if record == nil {
+		record = &shapeRecord{}
+	}
 	switch {
 	case resolution.Class.Effect() == outcome.EffectFail:
 		if !s.clock.Now().Before(s.config.WarmupEnds) {
@@ -307,18 +384,38 @@ func (s *Scheduler) recheck(ctx context.Context, candidate model.Candidate) {
 	case resolution.Class != outcome.Unresolved:
 		record.unresolvedInARow = 0
 	}
-	s.mutex.Unlock()
-	if resolution.Reason != "" {
-		s.logger.Debug("recheck ended", "shape", shape, "class", resolution.Class.String(),
-			"rounds", resolution.Rounds, "reason", resolution.Reason)
+	s.storeRecordLocked(shape, record)
+	waiting := s.waitingByShape[shape]
+	if record.state == shapeUnknown || waiting == nil {
+		return nil
 	}
-	s.record([]classEnding{{shape: shape, class: resolution.Class, example: resolution.Example}})
+	delete(s.waitingByShape, shape)
+	s.removeFromLineLocked(shape)
+	s.keptBytes -= waiting.bytes
+	return []classEnding{{shape: shape, class: record.state.ending()}}
 }
 
-// endCancelled records a candidate taken from the line just as the run
-// ended.
-func (s *Scheduler) endCancelled(candidate model.Candidate) {
-	s.record([]classEnding{{shape: candidate.Query.Shape, class: outcome.UnverifiedBudget}})
+// storeRecordLocked keeps record if it carries history and there's room,
+// and forgets a neutral one.
+func (s *Scheduler) storeRecordLocked(shape string, record *shapeRecord) {
+	_, isKept := s.recordByShape[shape]
+	switch {
+	case record.isNeutral():
+		delete(s.recordByShape, shape)
+	case isKept:
+	case s.config.MaxShapeRecords > 0 && len(s.recordByShape) >= s.config.MaxShapeRecords:
+		s.logger.Debug("scheduler shape history full; not keeping this shape's", "shape", shape)
+	default:
+		s.recordByShape[shape] = record
+	}
+}
+
+// ending is the class a later candidate of a shape in this state ends with.
+func (state shapeState) ending() outcome.Class {
+	if state == shapeFailing {
+		return outcome.UnverifiedShapeFailing
+	}
+	return outcome.UnverifiedChurning
 }
 
 func (s *Scheduler) record(endings []classEnding) {
@@ -328,15 +425,6 @@ func (s *Scheduler) record(endings []classEnding) {
 			s.rechecks.WithLabelValues(ending.class.String()).Inc()
 		}
 	}
-}
-
-func (s *Scheduler) recordLocked(shape string) *shapeRecord {
-	record := s.recordByShape[shape]
-	if record == nil {
-		record = &shapeRecord{}
-		s.recordByShape[shape] = record
-	}
-	return record
 }
 
 func (s *Scheduler) removeFromLineLocked(shape string) {

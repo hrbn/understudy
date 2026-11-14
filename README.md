@@ -97,7 +97,7 @@ cp examples/config.yaml understudy.yaml   # then edit the addresses and file pat
 - The primary sees the proxy's address for every client connection.
 - Statements with a message over 1 MiB are relayed but not shadowed.
 - One database: sessions connected to a database other than the one the catalog was read from are relayed but not shadowed.
-- Reads inside `REPEATABLE READ` and `SERIALIZABLE` transactions, and reads after a write in the same transaction, can't be reproduced on the shadow and are skipped. So are reads before a write when the transaction then wrote a table they read. Writes made by triggers aren't seen, so a read before one can be shadowed and differ.
+- Reads inside `REPEATABLE READ` and `SERIALIZABLE` transactions, and reads after a write in the same transaction, can't be reproduced on the shadow and are skipped. So are reads before a write when the transaction then wrote a table they read. Writes made by triggers, including foreign-key `ON DELETE` and `ON UPDATE` actions, aren't seen, so a read before one can be shadowed and differ.
 - During a drain, a query that arrives after the proxy has decided to close its idle session gets 57P01 before it runs.
 - The verdict covers the reads that were shadowed. The report lists the busiest skipped shapes and why they were skipped.
 

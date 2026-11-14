@@ -440,6 +440,20 @@ func TestShapesAreDescribedOnceWithMaskedSQL(t *testing.T) {
 	}
 }
 
+// The report shows a shape's SQL even with values masked, so a comment's
+// contents mustn't reach it.
+func TestDescribedSQLHasNoComments(t *testing.T) {
+	h := newHarness(t, loadFixtureCatalog(t))
+	decision := h.runRecord(h.statement("SELECT id FROM accounts /* user: alice@example.com */ WHERE id = 7 -- req 1234"))
+	if decision.job == nil {
+		t.Fatalf("decision %s, want a job", decision.name())
+	}
+	described := h.decisions.described(decision.job.Query.Shape)
+	if len(described) != 1 || strings.Contains(described[0], "alice") || strings.Contains(described[0], "1234") {
+		t.Errorf("described SQL = %q, want it without the comments", described)
+	}
+}
+
 func TestSimpleQueryJobsUseTheirStatement(t *testing.T) {
 	h := newHarness(t, loadFixtureCatalog(t))
 	events := h.runQuery("SELECT id FROM accounts; SELECT 2 FROM ledger_entries", 2)
