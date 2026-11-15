@@ -263,15 +263,6 @@ func TestRereadWaitsForTheConfirmDelay(t *testing.T) {
 	}
 }
 
-func TestBudgetRefusalBeforeTheReread(t *testing.T) {
-	setup := newFixture([]testutil.Reply{reply(rows(1, 1))}, nil)
-	setup.budget.Rounds = 1
-	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
-	if got.Class != outcome.UnverifiedBudget {
-		t.Fatalf("got %s, want unverified_budget: an unreread match must not confirm", got.Class)
-	}
-}
-
 func TestStopBeforeTheRereadIsUnresolved(t *testing.T) {
 	setup := newFixture([]testutil.Reply{reply(rows(1, 1))}, nil)
 	setup.round.ConfirmDelay = time.Hour
@@ -329,6 +320,21 @@ func TestConfirmationNeedsBothRereads(t *testing.T) {
 	}
 	if len(waits) != 2 || waits[0] != 100*time.Millisecond || waits[1] != time.Second {
 		t.Fatalf("waits %v, want 100ms then 1s", waits)
+	}
+}
+
+// The rereads overdraw the budget: a candidate whose P2 was admitted
+// finishes even when new candidates spent the balance while it waited.
+func TestRereadsOverdrawTheBudget(t *testing.T) {
+	setup := newFixture([]testutil.Reply{reply(rows(1, 1)), reply(rows(1, 1)), reply(rows(1, 1))}, nil)
+	setup.budget.Rounds = 1 // admits P2 and refuses every later Reserve
+	setup.round.ConfirmDelay, setup.round.SecondConfirmDelay = 100*time.Millisecond, time.Second
+	got, _ := runAdvancingClock(t, setup, candidate(rows(1, 1), rows(2, 1)))
+	if got.Class != outcome.Value {
+		t.Fatalf("got %s (%s), want value", got.Class, got.Reason)
+	}
+	if setup.budget.Overdrafts != 2 || len(setup.budget.Charged) != 3 {
+		t.Fatalf("%d overdrafts and %d charged reads, want 2 and 3", setup.budget.Overdrafts, len(setup.budget.Charged))
 	}
 }
 

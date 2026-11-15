@@ -286,6 +286,12 @@ func (b *AdmitAllBudget) Reserve(p0Duration time.Duration) (time.Duration, bool)
 	return min(max(timeout, b.MinTimeout), b.MaxTimeout), true
 }
 
+// ReserveOverdraft gives the timeout Reserve would.
+func (b *AdmitAllBudget) ReserveOverdraft(p0Duration time.Duration) time.Duration {
+	timeout, _ := b.Reserve(p0Duration)
+	return timeout
+}
+
 // Settle records the primary time a read used.
 func (b *AdmitAllBudget) Settle(_, actual time.Duration) {
 	b.mu.Lock()
