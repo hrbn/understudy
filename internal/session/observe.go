@@ -67,6 +67,17 @@ type observer struct {
 	// statement's completion, error or suspension, or a ReadyForQuery.
 	lastFinish time.Time
 	dataRow    pgproto3.DataRow
+	// deferred is the last extended-protocol statement, whose record waits
+	// for the next backend message to learn whether it ended its unit.
+	deferred *deferredStatement
+}
+
+// deferredStatement is a completed statement's record and what the emitter
+// needs with it, taken when the statement completed.
+type deferredStatement struct {
+	record   model.StatementRecord
+	unit     unitPosition
+	reported []model.Setting
 }
 
 func newObserver(logger *slog.Logger, emitter recordEmitter, canonicalMaxValueBytes int) *observer {
@@ -269,6 +280,7 @@ func (o *observer) observeBackend(message wire.Message) {
 		o.unansweredSyncs = max(0, o.unansweredSyncs-1)
 	}
 	if o.isPassThrough {
+		o.flushDeferred(message.Type == 'Z' && o.lastStatus == 'I')
 		o.result = resultProgress{}
 		o.countPassThrough(message)
 		return
@@ -537,6 +549,7 @@ func (o *observer) enterDiscard() {
 }
 
 func (o *observer) observeReadyForQuery(status byte) {
+	o.flushDeferred(status == 'I')
 	head := o.head()
 	if head == nil || (head.kind != requestSync && head.kind != requestQuery && head.kind != requestFunctionCall) {
 		o.switchToPassThrough("unexpected ReadyForQuery", 'Z')
@@ -673,8 +686,30 @@ func (o *observer) emitFunctionCall(head *request, code string) {
 	o.emitStatement(record)
 }
 
+// emitStatement sends a completed statement's record. A simple Query's
+// statements go at once, since the Query's end closes their unit. An
+// extended-protocol statement's record is deferred to the next statement
+// or ReadyForQuery, which tells whether it was the last in its unit.
 func (o *observer) emitStatement(record model.StatementRecord) {
-	o.emitter.statement(record, o.transaction.nextStatement(), o.settings.snapshot())
+	o.flushDeferred(false)
+	unit, reported := o.transaction.nextStatement(), o.settings.snapshot()
+	if record.QueryIndex >= 0 {
+		o.emitter.statement(record, unit, reported)
+		return
+	}
+	o.deferred = &deferredStatement{record: record, unit: unit, reported: reported}
+}
+
+// flushDeferred sends the deferred statement's record, if there is one.
+// The primary-to-client loop calls it, and finish once both loops ended.
+func (o *observer) flushDeferred(isLastInUnit bool) {
+	if o.deferred == nil {
+		return
+	}
+	deferred := o.deferred
+	o.deferred = nil
+	deferred.record.IsLastInUnit = isLastInUnit
+	o.emitter.statement(deferred.record, deferred.unit, deferred.reported)
 }
 
 func (o *observer) reportParameter(body []byte) {

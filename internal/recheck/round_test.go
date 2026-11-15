@@ -63,7 +63,7 @@ func reply(result model.Result) testutil.Reply { return testutil.Reply{Result: r
 
 func TestConfirmedValue(t *testing.T) {
 	setup := newFixture([]testutil.Reply{reply(rows(1, 1)), reply(rows(1, 1))}, nil)
-	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)))
+	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
 	if got.Class != outcome.Value || got.Rounds != 1 {
 		t.Fatalf("got %s after %d rounds, want value after 1", got.Class, got.Rounds)
 	}
@@ -77,7 +77,7 @@ func TestConfirmedValue(t *testing.T) {
 
 func TestConfirmedRowCount(t *testing.T) {
 	setup := newFixture([]testutil.Reply{reply(rows(1, 3)), reply(rows(1, 3))}, nil)
-	got := setup.round.Run(context.Background(), candidate(rows(1, 3), rows(2, 2)))
+	got := setup.round.Run(context.Background(), candidate(rows(1, 3), rows(2, 2)), 0)
 	if got.Class != outcome.RowCount {
 		t.Fatalf("got %s, want row_count", got.Class)
 	}
@@ -85,7 +85,7 @@ func TestConfirmedRowCount(t *testing.T) {
 
 func TestConfirmedError(t *testing.T) {
 	setup := newFixture([]testutil.Reply{reply(failed("22012")), reply(failed("22012"))}, nil)
-	got := setup.round.Run(context.Background(), candidate(failed("22012"), rows(2, 1)))
+	got := setup.round.Run(context.Background(), candidate(failed("22012"), rows(2, 1)), 0)
 	if got.Class != outcome.Error {
 		t.Fatalf("got %s, want error", got.Class)
 	}
@@ -93,7 +93,7 @@ func TestConfirmedError(t *testing.T) {
 
 func TestNotReproduced(t *testing.T) {
 	setup := newFixture([]testutil.Reply{reply(rows(2, 1))}, nil)
-	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)))
+	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
 	if got.Class != outcome.NotReproduced || got.Example != nil {
 		t.Fatalf("got %s, want not_reproduced without an example", got.Class)
 	}
@@ -106,7 +106,7 @@ func TestSecondRoundConfirms(t *testing.T) {
 		[]testutil.Reply{reply(rows(3, 1)), reply(rows(3, 1)), reply(rows(3, 1))},
 		[]testutil.Reply{reply(rows(4, 1))},
 	)
-	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)))
+	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
 	if got.Class != outcome.Value || got.Rounds != 2 {
 		t.Fatalf("got %s after %d rounds, want value after 2", got.Class, got.Rounds)
 	}
@@ -123,7 +123,7 @@ func TestSecondRoundShadowCatchesUp(t *testing.T) {
 		[]testutil.Reply{reply(rows(3, 1))},
 		[]testutil.Reply{reply(rows(3, 1))},
 	)
-	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)))
+	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
 	if got.Class != outcome.NotReproduced || got.Rounds != 1 {
 		t.Fatalf("got %s after %d rounds, want not_reproduced", got.Class, got.Rounds)
 	}
@@ -137,7 +137,7 @@ func TestMaxRoundsUnresolved(t *testing.T) {
 		[]testutil.Reply{reply(rows(3, 1)), reply(rows(5, 1)), reply(rows(7, 1))},
 		[]testutil.Reply{reply(rows(4, 1)), reply(rows(6, 1))},
 	)
-	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)))
+	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
 	if got.Class != outcome.Unresolved || got.Rounds != 3 || !got.IsDataStillChanging {
 		t.Fatalf("got %s after %d rounds (data still changing %v), want unresolved after 3 with the data still changing",
 			got.Class, got.Rounds, got.IsDataStillChanging)
@@ -156,7 +156,7 @@ func TestPrimaryFailuresEndUnresolved(t *testing.T) {
 	for name, primaryReply := range cases {
 		t.Run(name, func(t *testing.T) {
 			setup := newFixture([]testutil.Reply{primaryReply}, nil)
-			got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)))
+			got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
 			if got.Class != outcome.Unresolved || got.IsDataStillChanging {
 				t.Fatalf("got %s (data still changing %v), want unresolved by the failure", got.Class, got.IsDataStillChanging)
 			}
@@ -174,7 +174,7 @@ func TestInfrastructureFailureInFirstPassIsNeverConfirmed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			// P2 equals P0, which would confirm a real difference.
 			setup := newFixture([]testutil.Reply{reply(firstPass.P0)}, nil)
-			got := setup.round.Run(context.Background(), firstPass)
+			got := setup.round.Run(context.Background(), firstPass, 0)
 			if got.Class != outcome.Unresolved || len(setup.budget.Charged) != 0 {
 				t.Fatalf("got %s with %d primary reads, want unresolved with none", got.Class, len(setup.budget.Charged))
 			}
@@ -185,14 +185,14 @@ func TestInfrastructureFailureInFirstPassIsNeverConfirmed(t *testing.T) {
 func TestShadowAndStampFailuresEndUnresolved(t *testing.T) {
 	t.Run("shadow timeout", func(t *testing.T) {
 		setup := newFixture([]testutil.Reply{reply(rows(3, 1))}, []testutil.Reply{reply(failed("57014"))})
-		if got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1))); got.Class != outcome.Unresolved {
+		if got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0); got.Class != outcome.Unresolved {
 			t.Fatalf("got %s, want unresolved", got.Class)
 		}
 	})
 	t.Run("stamp error", func(t *testing.T) {
 		setup := newFixture([]testutil.Reply{reply(rows(3, 1))}, nil)
 		setup.stamper.Err = errors.New("primary unreachable")
-		if got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1))); got.Class != outcome.Unresolved {
+		if got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0); got.Class != outcome.Unresolved {
 			t.Fatalf("got %s, want unresolved", got.Class)
 		}
 	})
@@ -201,7 +201,7 @@ func TestShadowAndStampFailuresEndUnresolved(t *testing.T) {
 func TestBudgetRefusalInLaterRound(t *testing.T) {
 	setup := newFixture([]testutil.Reply{reply(rows(3, 1))}, []testutil.Reply{reply(rows(4, 1))})
 	setup.budget.Rounds = 1
-	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)))
+	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
 	if got.Class != outcome.UnverifiedBudget || got.Rounds != 2 {
 		t.Fatalf("got %s after %d rounds, want unverified_budget in round 2", got.Class, got.Rounds)
 	}
@@ -211,7 +211,7 @@ func TestShortPrimaryGetsMinimumTimeout(t *testing.T) {
 	fast := rows(1, 1)
 	fast.Duration = time.Millisecond
 	setup := newFixture([]testutil.Reply{reply(fast), reply(fast)}, nil)
-	setup.round.Run(context.Background(), candidate(fast, rows(2, 1)))
+	setup.round.Run(context.Background(), candidate(fast, rows(2, 1)), 0)
 	if len(setup.primary.Timeouts) != 2 || setup.primary.Timeouts[0] != 10*time.Millisecond {
 		t.Fatalf("a 1 ms P0 must get the 10 ms minimum timeout, got %v", setup.primary.Timeouts)
 	}
@@ -221,7 +221,7 @@ func TestRereadThatMatchesTheShadowIsNotReproduced(t *testing.T) {
 	// P2 equals P0 because the primary hadn't yet made visible a commit the
 	// shadow had applied; the reread sees it.
 	setup := newFixture([]testutil.Reply{reply(rows(1, 1)), reply(rows(2, 1))}, nil)
-	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)))
+	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
 	if got.Class != outcome.NotReproduced || got.Example != nil {
 		t.Fatalf("got %s, want not_reproduced", got.Class)
 	}
@@ -232,7 +232,7 @@ func TestRereadThatChangedStartsAnotherRound(t *testing.T) {
 		[]testutil.Reply{reply(rows(1, 1)), reply(rows(3, 1)), reply(rows(3, 1)), reply(rows(3, 1))},
 		[]testutil.Reply{reply(rows(4, 1))},
 	)
-	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)))
+	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
 	if got.Class != outcome.Value || got.Rounds != 2 {
 		t.Fatalf("got %s after %d rounds, want value after 2", got.Class, got.Rounds)
 	}
@@ -246,7 +246,7 @@ func TestRereadWaitsForTheConfirmDelay(t *testing.T) {
 	clock := testutil.NewManualClock(start)
 	setup.round.Clock, setup.round.ConfirmDelay = clock, 100*time.Millisecond
 	finished := make(chan Resolution, 1)
-	go func() { finished <- setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1))) }()
+	go func() { finished <- setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for clock.ActiveTimers() == 0 {
 		if time.Now().After(deadline) {
@@ -266,7 +266,7 @@ func TestRereadWaitsForTheConfirmDelay(t *testing.T) {
 func TestBudgetRefusalBeforeTheReread(t *testing.T) {
 	setup := newFixture([]testutil.Reply{reply(rows(1, 1))}, nil)
 	setup.budget.Rounds = 1
-	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)))
+	got := setup.round.Run(context.Background(), candidate(rows(1, 1), rows(2, 1)), 0)
 	if got.Class != outcome.UnverifiedBudget {
 		t.Fatalf("got %s, want unverified_budget: an unreread match must not confirm", got.Class)
 	}
@@ -278,7 +278,7 @@ func TestStopBeforeTheRereadIsUnresolved(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	setup.round.Clock = testutil.NewManualClock(start)
-	got := setup.round.Run(ctx, candidate(rows(1, 1), rows(2, 1)))
+	got := setup.round.Run(ctx, candidate(rows(1, 1), rows(2, 1)), 0)
 	if got.Class != outcome.Unresolved {
 		t.Fatalf("got %s, want unresolved", got.Class)
 	}

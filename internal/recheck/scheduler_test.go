@@ -32,7 +32,7 @@ func newScriptedRunner() *scriptedRunner {
 	return &scriptedRunner{release: make(chan struct{})}
 }
 
-func (r *scriptedRunner) Run(ctx context.Context, candidate model.Candidate) Resolution {
+func (r *scriptedRunner) Run(ctx context.Context, candidate model.Candidate, _ time.Duration) Resolution {
 	r.mutex.Lock()
 	r.rechecked = append(r.rechecked, candidate)
 	resolutionFor := r.resolutionFor
@@ -70,14 +70,29 @@ func (r *scriptedRunner) recheckedSQL() []string {
 	return statements
 }
 
-// settableBalance is a budget balance the test sets directly.
-type settableBalance struct{ available atomic.Int64 }
-
-func (b *settableBalance) Admits(estimate time.Duration) bool {
-	return time.Duration(b.available.Load()) >= max(estimate, 0)
+// settableBalance is a budget balance the test sets directly. Reserve
+// takes the estimate from it; nothing is refunded.
+type settableBalance struct {
+	mutex     sync.Mutex
+	available time.Duration
 }
 
-func (b *settableBalance) set(available time.Duration) { b.available.Store(int64(available)) }
+func (b *settableBalance) Reserve(estimate time.Duration) (time.Duration, bool) {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	estimate = max(estimate, 0)
+	if b.available < estimate {
+		return 0, false
+	}
+	b.available -= estimate
+	return estimate, true
+}
+
+func (b *settableBalance) set(available time.Duration) {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	b.available = available
+}
 
 type schedulerFixture struct {
 	scheduler *Scheduler
@@ -189,7 +204,7 @@ func TestSchedulerWaitsUntilTheBalanceCoversTheHeadShape(t *testing.T) {
 		t.Fatalf("rechecked %v before the balance covered the head shape", got)
 	}
 
-	fixture.balance.set(20 * time.Millisecond)
+	fixture.balance.set(25 * time.Millisecond) // the fake doesn't refund, so it pays for both
 	fixture.clock.Advance(pollInterval)
 	waitUntil(t, "both rechecks end", func() bool { return fixture.classCount(outcome.NotReproduced) == 2 })
 	if got := fixture.runner.recheckedSQL(); fmt.Sprint(got) != "[expensive cheap]" {
@@ -515,5 +530,52 @@ func TestSchedulerBoundsShapeHistory(t *testing.T) {
 	recheckAll("changing", 5)
 	if got := historyCount(); got != 2 {
 		t.Fatalf("history kept for %d shapes, want the bound of 2", got)
+	}
+}
+
+// Two workers and a balance for one read: the second candidate stays in
+// line until the budget can pay for it, instead of leaving the line and
+// being refused.
+func TestSchedulerReservesBeforeACandidateLeavesTheLine(t *testing.T) {
+	fixture := newSchedulerFixture(t, SchedulerConfig{Concurrency: 2})
+	fixture.runner.isBlocking = true
+	fixture.balance.set(10 * time.Millisecond)
+	fixture.scheduler.Offer(waitingFor("a", "a", 10*time.Millisecond))
+	fixture.scheduler.Offer(waitingFor("b", "b", 10*time.Millisecond))
+	fixture.start(t)
+	waitUntil(t, "one recheck runs", func() bool { return fixture.runner.running.Load() == 1 })
+	waitForTimer(t, fixture.clock)
+	if got := fixture.runner.recheckedSQL(); fmt.Sprint(got) != "[a]" {
+		t.Fatalf("started %v with a balance for one read", got)
+	}
+	if got := len(fixture.outcomes.Classes()); got != 0 {
+		t.Fatalf("%d candidates ended; b must still be waiting", got)
+	}
+	fixture.balance.set(10 * time.Millisecond)
+	fixture.clock.Advance(pollInterval)
+	waitUntil(t, "the second recheck starts", func() bool { return fixture.runner.running.Load() == 2 })
+}
+
+// A head shape the budget can't pay for leaves the line after MaxWait even
+// while newer candidates keep replacing its waiting one, so the shapes
+// behind it get the budget.
+func TestSchedulerReplacementsDontHoldTheHeadPastMaxWait(t *testing.T) {
+	fixture := newSchedulerFixture(t, SchedulerConfig{MaxWait: time.Second})
+	fixture.balance.set(5 * time.Millisecond)
+	fixture.scheduler.Offer(waitingFor("expensive", "expensive 0", 20*time.Millisecond))
+	fixture.start(t)
+	for i := 1; i <= 30 && fixture.classCount(outcome.NotReproduced) == 0; i++ {
+		waitForTimer(t, fixture.clock)
+		fixture.clock.Advance(pollInterval)
+		if i == 5 { // half a second in, so it hasn't waited MaxWait when the head expires
+			fixture.scheduler.Offer(waitingFor("cheap", "cheap", time.Millisecond))
+		}
+		if i%3 == 0 { // a replacement every 300 ms, much faster than MaxWait
+			fixture.scheduler.Offer(waitingFor("expensive", fmt.Sprintf("expensive %d", i), 20*time.Millisecond))
+		}
+	}
+	waitUntil(t, "the cheap shape is rechecked", func() bool { return fixture.classCount(outcome.NotReproduced) == 1 })
+	if got := fixture.runner.recheckedSQL(); fmt.Sprint(got) != "[cheap]" {
+		t.Fatalf("rechecked %v, want [cheap]", got)
 	}
 }

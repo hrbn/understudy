@@ -133,7 +133,7 @@ func loadFixtureCatalog(t testing.TB) *catalog.Snapshot {
 
 func testConfig() Config {
 	return Config{
-		Workers: 1, WorkerChannel: 64, MaxInflightBytes: 1 << 20, CacheEntries: 256,
+		Workers: 1, WorkerChannel: 64, MaxInflightBytes: 1 << 20, MaxHeldBytes: 1 << 20, CacheEntries: 256,
 		Allowlist: testAllowlist, Ignore: testIgnore,
 		DeniedViews: []string{"public.internal_view"}, AllowedFunctions: []string{"public.trusted_score"},
 	}
@@ -185,11 +185,33 @@ var defaultColumns = func() []model.Column {
 // statement builds the next statement record of the current unit.
 func (h *harness) statement(sql string) model.StatementRecord {
 	h.sequence++
+	tag := commandTag(sql)
 	return model.StatementRecord{
 		Kind: model.RecordStatement, SessionID: 1, Sequence: h.sequence, UnitID: h.unitID, QueryIndex: -1,
 		SQL: sql, Columns: defaultColumns, Startup: h.startup, Reported: h.reported, StatusBefore: h.status,
-		CommandTag: commandTag(sql), Size: len(sql),
+		CommandTag: tag, Size: len(sql), IsLastInUnit: h.isLastInUnit(tag),
 	}
+}
+
+// isLastInUnit is what the session would set with each statement followed
+// by its Sync: true from idle, except for a BEGIN, and for the COMMIT or
+// ROLLBACK that ends a block.
+func (h *harness) isLastInUnit(tag string) bool {
+	switch tag {
+	case "BEGIN":
+		return false
+	case "COMMIT", "ROLLBACK":
+		return true
+	}
+	return h.status == 'I'
+}
+
+// pipelined returns a statement sent with others before one Sync, so the
+// session didn't mark it last in its unit.
+func (h *harness) pipelined(sql string) model.StatementRecord {
+	record := h.statement(sql)
+	record.IsLastInUnit = false
+	return record
 }
 
 // commandTag guesses the tag the server would send, which only stubs and

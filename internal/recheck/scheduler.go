@@ -12,16 +12,18 @@ import (
 	"github.com/hrbn/understudy/internal/outcome"
 )
 
-// Runner rechecks one candidate; *Round is the implementation.
+// Runner rechecks one candidate; *Round is the implementation. reserved is
+// the timeout already reserved for its first primary read, which the
+// runner settles.
 type Runner interface {
-	Run(ctx context.Context, candidate model.Candidate) Resolution
+	Run(ctx context.Context, candidate model.Candidate, reserved time.Duration) Resolution
 }
 
-// Balance is the part of the budget the scheduler reads.
+// Balance is the part of the budget the scheduler uses: it reserves the
+// first primary read of a recheck before the candidate leaves the line, so
+// two candidates can't start on the same balance.
 type Balance interface {
-	// Admits reports whether the budget would admit a primary read
-	// estimated to take estimate.
-	Admits(estimate time.Duration) bool
+	Reserve(p0Duration time.Duration) (timeout time.Duration, isAdmitted bool)
 }
 
 // SchedulerConfig holds the recheck.* scheduling settings.
@@ -78,8 +80,10 @@ func (r *shapeRecord) isNeutral() bool { return r.state == shapeUnknown && r.unr
 
 type waitingCandidate struct {
 	candidate model.Candidate
-	offeredAt time.Time
-	bytes     int
+	// queuedAt is when the shape took its place in line. A newer candidate
+	// keeps it, so replacements can't hold the place past MaxWait.
+	queuedAt time.Time
+	bytes    int
 }
 
 // classEnding is a candidate's final class, recorded once the scheduler's
@@ -164,9 +168,10 @@ func (s *Scheduler) Offer(candidate model.Candidate) {
 func (s *Scheduler) queueLocked(candidate model.Candidate) []classEnding {
 	shape := candidate.Query.Shape
 	var endings []classEnding
-	waiting := &waitingCandidate{candidate: candidate, offeredAt: s.clock.Now(), bytes: candidateBytes(candidate)}
+	waiting := &waitingCandidate{candidate: candidate, queuedAt: s.clock.Now(), bytes: candidateBytes(candidate)}
 	previous := s.waitingByShape[shape]
 	if previous != nil {
+		waiting.queuedAt = previous.queuedAt
 		endings = append(endings, classEnding{shape: shape, class: outcome.UnverifiedBudget})
 		s.keptBytes -= previous.bytes
 	}
@@ -236,7 +241,7 @@ func (s *Scheduler) loop(ctx context.Context) {
 		if !s.acquireSlot(ctx) {
 			return
 		}
-		candidate, flight, shouldWait := s.next()
+		candidate, flight, reserved, shouldWait := s.next()
 		if shouldWait {
 			<-s.slots
 			if !s.sleep(ctx) {
@@ -246,7 +251,7 @@ func (s *Scheduler) loop(ctx context.Context) {
 		}
 		s.running.Go(func() {
 			defer func() { <-s.slots }()
-			s.recheck(ctx, flight, candidate)
+			s.recheck(ctx, flight, candidate, reserved)
 		})
 	}
 }
@@ -279,21 +284,22 @@ func (s *Scheduler) acquireSlot(ctx context.Context) bool {
 }
 
 // next expires old candidates and takes the head shape's candidate if the
-// budget admits its P0 duration, registering it as in flight. shouldWait
+// budget reserves its first read, registering it as in flight. shouldWait
 // is true when there's nothing to start yet.
-func (s *Scheduler) next() (candidate model.Candidate, flight uint64, shouldWait bool) {
+func (s *Scheduler) next() (candidate model.Candidate, flight uint64, reserved time.Duration, shouldWait bool) {
 	s.mutex.Lock()
 	endings := s.expireLocked()
 	if len(s.line) == 0 {
 		s.mutex.Unlock()
 		s.record(endings)
-		return model.Candidate{}, 0, true
+		return model.Candidate{}, 0, 0, true
 	}
 	head := s.waitingByShape[s.line[0]]
-	if !s.balance.Admits(head.candidate.P0.Duration) {
+	reserved, isAdmitted := s.balance.Reserve(head.candidate.P0.Duration)
+	if !isAdmitted {
 		s.mutex.Unlock()
 		s.record(endings)
-		return model.Candidate{}, 0, true
+		return model.Candidate{}, 0, 0, true
 	}
 	shape := head.candidate.Query.Shape
 	s.line = s.line[1:]
@@ -304,17 +310,21 @@ func (s *Scheduler) next() (candidate model.Candidate, flight uint64, shouldWait
 	s.shapeByFlight[flight] = shape
 	s.mutex.Unlock()
 	s.record(endings)
-	return head.candidate, flight, false
+	return head.candidate, flight, reserved, false
 }
 
-// expireLocked ends candidates that have waited longer than MaxWait.
+// expireLocked ends the candidates of shapes that have held their place in
+// line longer than MaxWait. A shape whose candidates keep being replaced
+// still leaves the line after MaxWait, and its next candidate joins at the
+// back, so a head shape the budget can't pay for doesn't block the others
+// for good.
 func (s *Scheduler) expireLocked() []classEnding {
 	now := s.clock.Now()
 	var endings []classEnding
 	kept := s.line[:0]
 	for _, shape := range s.line {
 		waiting := s.waitingByShape[shape]
-		if now.Sub(waiting.offeredAt) > s.config.MaxWait {
+		if now.Sub(waiting.queuedAt) > s.config.MaxWait {
 			endings = append(endings, classEnding{shape: shape, class: outcome.UnverifiedBudget})
 			delete(s.waitingByShape, shape)
 			s.keptBytes -= waiting.bytes
@@ -340,8 +350,8 @@ func (s *Scheduler) sleep(ctx context.Context) bool {
 	return true
 }
 
-func (s *Scheduler) recheck(ctx context.Context, flight uint64, candidate model.Candidate) {
-	resolution := s.runner.Run(ctx, candidate)
+func (s *Scheduler) recheck(ctx context.Context, flight uint64, candidate model.Candidate, reserved time.Duration) {
+	resolution := s.runner.Run(ctx, candidate, reserved)
 	shape := candidate.Query.Shape
 	s.mutex.Lock()
 	if _, isInFlight := s.shapeByFlight[flight]; !isInFlight {

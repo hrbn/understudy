@@ -122,6 +122,24 @@ func TestNormalizedTextMasksLiterals(t *testing.T) {
 			t.Errorf("%q normalized to %q, want %q", sql, normalized, want)
 		}
 	}
+	// Normalize leaves the literals of some statements in place. Their text
+	// is refused rather than shown.
+	for _, sql := range []string{
+		"COMMENT ON TABLE accounts IS 'secret'",
+		"COPY accounts FROM '/secret/path'",
+		"CREATE TABLE z (a int DEFAULT 42, b text CHECK (b <> 'secret'))",
+		"PREPARE p AS SELECT name FROM accounts WHERE id = 123456789",
+	} {
+		if normalized := parseSQL(sql, false).statements[0].normalized; normalized != "" {
+			t.Errorf("%q normalized to %q, want no text: it keeps a literal", sql, normalized)
+		}
+	}
+	// The integers Normalize keeps in a SELECT are type modifiers and
+	// positions, which the text keeps.
+	const structural = "SELECT amount::numeric(18,2) FROM accounts WHERE id = 7 ORDER BY 1 LIMIT 10"
+	if normalized := parseSQL(structural, false).statements[0].normalized; normalized != "SELECT amount::numeric(18,2) FROM accounts WHERE id = $1 ORDER BY 1 LIMIT $2" {
+		t.Errorf("%q normalized to %q", structural, normalized)
+	}
 	// Normalize can't lex with standard_conforming_strings off, so a
 	// non-standard statement keeps no text rather than risk a half-masked
 	// literal.

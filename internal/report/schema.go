@@ -141,9 +141,9 @@ type OverheadQueries struct {
 type Shape struct {
 	Fingerprint string `json:"fingerprint"`
 	// SQL is the normalized statement, literals replaced by $n and comments
-	// removed. It's empty
-	// for the unknown and other shapes, and for shapes only seen from
-	// sessions with standard_conforming_strings off.
+	// removed. It's empty for the unknown and other shapes, for shapes only
+	// seen from sessions with standard_conforming_strings off, and when the
+	// normalized text still holds a literal.
 	SQL       string           `json:"sql"`
 	IsFailing bool             `json:"failing"`
 	Counts    Counts           `json:"counts"`

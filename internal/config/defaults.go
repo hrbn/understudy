@@ -58,6 +58,7 @@ var Defaults = []Entry{
 	{"classify.cache_entries", "10000", "Entries in each classification cache."},
 	{"classify.worker_channel", "4096", "Records each classifier worker's channel holds."},
 	{"classify.max_inflight_bytes", "64MiB", "Bound on bytes held in all classifier channels."},
+	{"classify.max_held_bytes", "16MiB", "Bound on bytes of reads held until their transaction ends, apart from the channels' bound."},
 	{"classify.denied_views", "[]", "Schema-qualified views whose statements are never shadowed."},
 	{"classify.allowed_functions", "[]", "STABLE non-SQL functions known to read only published tables."},
 
