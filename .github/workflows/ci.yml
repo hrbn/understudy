@@ -52,7 +52,24 @@ jobs:
         env:
           PG_PRIMARY_VERSION: ${{ matrix.versions.primary }}
           PG_SHADOW_VERSION: ${{ matrix.versions.shadow }}
-        run: make it
+        # Prints load, memory, disk and the busiest processes every minute,
+        # for a runner that is lost before its log is complete. The 45m test
+        # limit is above the usual 30 to 40 minutes.
+        run: |
+          (
+            while true; do
+              echo "resources $(date -u +%H:%M:%S): $(uptime | sed 's/.*load/load/')"
+              free -m | sed 's/^/resources   /'
+              df -h / | tail -1 | sed 's/^/resources   disk /'
+              ps -eo pcpu,rss,comm --sort=-pcpu | head -6 | sed 's/^/resources   /'
+              sleep 60
+            done
+          ) &
+          monitor=$!
+          status=0
+          make it IT_TIMEOUT=45m || status=$?
+          kill "$monitor"
+          exit "$status"
 
   conformance:
     runs-on: ubuntu-24.04

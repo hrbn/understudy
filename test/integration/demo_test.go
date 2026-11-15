@@ -251,18 +251,26 @@ func TestPrefixShadowing(t *testing.T) {
 			for time.Now().Before(loadDeadline) {
 				<-ticker.C
 				account := 1 + rand.IntN(4000)
-				err := pgx.BeginFunc(ctx, conn, func(transaction pgx.Tx) error {
-					if err := readAll(ctx, transaction, otherTableSQL, 1+rand.IntN(2000)); err != nil {
-						return err
+				// A transaction takes milliseconds. The timeout only ends one
+				// that has stalled, so the test fails naming the statement
+				// instead of waiting forever.
+				transactionContext, stopTransaction := context.WithTimeout(ctx, 10*time.Second)
+				err := pgx.BeginFunc(transactionContext, conn, func(transaction pgx.Tx) error {
+					if err := readAll(transactionContext, transaction, otherTableSQL, 1+rand.IntN(2000)); err != nil {
+						return fmt.Errorf("%s: %w", otherTableSQL, err)
 					}
-					if err := readAll(ctx, transaction, sameTableSQL, account); err != nil {
-						return err
+					if err := readAll(transactionContext, transaction, sameTableSQL, account); err != nil {
+						return fmt.Errorf("%s: %w", sameTableSQL, err)
 					}
-					if _, err := transaction.Exec(ctx, writeSQL, account, "EUR"); err != nil {
-						return err
+					if _, err := transaction.Exec(transactionContext, writeSQL, account, "EUR"); err != nil {
+						return fmt.Errorf("%s: %w", writeSQL, err)
 					}
-					return readAll(ctx, transaction, afterWriteSQL, account)
+					if err := readAll(transactionContext, transaction, afterWriteSQL, account); err != nil {
+						return fmt.Errorf("%s: %w", afterWriteSQL, err)
+					}
+					return nil
 				})
+				stopTransaction()
 				if err != nil {
 					loadErrors.add(err)
 					return

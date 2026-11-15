@@ -29,8 +29,12 @@ fuzz:
 lint:
 	golangci-lint run --build-tags integration,conformance
 
+# CI sets a shorter limit, so a hang prints every goroutine's stack before
+# the job's runner gives out.
+IT_TIMEOUT ?= 120m
+
 it:
-	$(GO) test -tags integration -timeout 120m -count 1 ./...
+	$(GO) test -tags integration -timeout $(IT_TIMEOUT) -count 1 ./...
 
 # The A/A run at 1 million shadowed reads (G3), on equal majors. About two
 # hours at the load generator's default rate.
