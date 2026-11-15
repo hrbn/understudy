@@ -283,3 +283,86 @@ func TestStopBeforeTheRereadIsUnresolved(t *testing.T) {
 		t.Fatalf("got %s, want unresolved", got.Class)
 	}
 }
+
+// runAdvancingClock runs the round on a manual clock, advancing it past
+// each wait as soon as the round starts one, and returns the resolution and
+// the waits it saw, in order.
+func runAdvancingClock(t *testing.T, setup *fixture, target model.Candidate) (Resolution, []time.Duration) {
+	t.Helper()
+	clock := testutil.NewManualClock(start)
+	setup.round.Clock = clock
+	finished := make(chan Resolution, 1)
+	go func() { finished <- setup.round.Run(context.Background(), target, 0) }()
+	var waits []time.Duration
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case resolution := <-finished:
+			return resolution, waits
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the round didn't finish")
+		}
+		if clock.ActiveTimers() > 0 {
+			delay := setup.round.ConfirmDelay
+			if len(waits) == 1 {
+				delay = setup.round.SecondConfirmDelay
+			}
+			waits = append(waits, delay)
+			clock.Advance(delay)
+			continue
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestConfirmationNeedsBothRereads(t *testing.T) {
+	setup := newFixture([]testutil.Reply{reply(rows(1, 1)), reply(rows(1, 1)), reply(rows(1, 1))}, nil)
+	setup.round.ConfirmDelay, setup.round.SecondConfirmDelay = 100*time.Millisecond, time.Second
+	got, waits := runAdvancingClock(t, setup, candidate(rows(1, 1), rows(2, 1)))
+	if got.Class != outcome.Value {
+		t.Fatalf("got %s, want value", got.Class)
+	}
+	if reads := len(setup.budget.Charged); reads != 3 {
+		t.Fatalf("%d primary reads, want P2 and two rereads", reads)
+	}
+	if len(waits) != 2 || waits[0] != 100*time.Millisecond || waits[1] != time.Second {
+		t.Fatalf("waits %v, want 100ms then 1s", waits)
+	}
+}
+
+// The second reread covers a commit the primary made visible more than
+// ConfirmDelay after it reached the shadow, as on a primary starved for CPU.
+func TestSecondRereadThatSeesTheCommitIsNotReproduced(t *testing.T) {
+	setup := newFixture([]testutil.Reply{reply(rows(1, 1)), reply(rows(1, 1)), reply(rows(2, 1))}, nil)
+	setup.round.ConfirmDelay, setup.round.SecondConfirmDelay = 100*time.Millisecond, time.Second
+	got, _ := runAdvancingClock(t, setup, candidate(rows(1, 1), rows(2, 1)))
+	if got.Class != outcome.NotReproduced || got.Example != nil {
+		t.Fatalf("got %s, want not_reproduced", got.Class)
+	}
+}
+
+func TestSecondRereadThatChangedStartsAnotherRound(t *testing.T) {
+	setup := newFixture(
+		[]testutil.Reply{reply(rows(1, 1)), reply(rows(1, 1)), reply(rows(3, 1)), reply(rows(3, 1)), reply(rows(3, 1)), reply(rows(3, 1))},
+		[]testutil.Reply{reply(rows(4, 1))},
+	)
+	setup.round.ConfirmDelay, setup.round.SecondConfirmDelay = 100*time.Millisecond, time.Second
+	got, _ := runAdvancingClock(t, setup, candidate(rows(1, 1), rows(2, 1)))
+	if got.Class != outcome.Value || got.Rounds != 2 {
+		t.Fatalf("got %s after %d rounds, want value after 2", got.Class, got.Rounds)
+	}
+	if len(setup.shadow.Stamps) != 1 {
+		t.Fatalf("shadow reads %v: the changed second reread must start a round with S′", setup.shadow.Stamps)
+	}
+}
+
+func TestSecondRereadFailureIsUnresolved(t *testing.T) {
+	setup := newFixture([]testutil.Reply{reply(rows(1, 1)), reply(rows(1, 1)), {Result: model.Result{SQLSTATE: "57014"}}}, nil)
+	setup.round.ConfirmDelay, setup.round.SecondConfirmDelay = 100*time.Millisecond, time.Second
+	got, _ := runAdvancingClock(t, setup, candidate(rows(1, 1), rows(2, 1)))
+	if got.Class != outcome.Unresolved || got.Reason != "primary second confirming reread failed with 57014" {
+		t.Fatalf("got %s (%q), want unresolved on the second reread", got.Class, got.Reason)
+	}
+}

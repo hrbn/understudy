@@ -22,6 +22,9 @@ func TestReportSettingsCoverTheDefaultsTable(t *testing.T) {
 	if settings["recheck.confirm_delay"] != "100ms" {
 		t.Errorf("recheck.confirm_delay = %q", settings["recheck.confirm_delay"])
 	}
+	if settings["recheck.second_confirm_delay"] != "1s" {
+		t.Errorf("recheck.second_confirm_delay = %q", settings["recheck.second_confirm_delay"])
+	}
 	if settings["classify.denied_views"] != "[app.audit_log, app.sessions]" {
 		t.Errorf("classify.denied_views = %q", settings["classify.denied_views"])
 	}

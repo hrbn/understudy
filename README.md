@@ -65,10 +65,10 @@ This starts a Postgres 18 primary, a Postgres 19 shadow with two planted defects
 The proxy runs a read on the primary (P0) and later on the shadow (S). Before S runs, the job waits until the shadow has applied the primary's WAL past a position sampled after P0 finished, so the shadow isn't behind P0. It can be ahead. When S differs from P0, the proxy reads the primary again (P2), as a read-only role:
 
 - If P2 equals S, the shadow showed a later state of the primary. That's lag, and the candidate ends as not reproduced.
-- If P2 equals P0, the primary kept P0's answer while the shadow returned something else. The proxy waits 100 ms and reads once more, because a commit reaches the shadow slightly before the primary makes it visible. If that read still equals P0, the mismatch is confirmed.
+- If P2 equals P0, the primary kept P0's answer while the shadow returned something else. The proxy waits 100 ms and reads once more, because a commit reaches the shadow slightly before the primary makes it visible, then waits 1 s and reads again for a primary too busy to make it visible sooner. If both reads still equal P0, the mismatch is confirmed.
 - If P2 differs from both, the data is changing. The round repeats up to three times before the candidate ends unresolved.
 
-The argument has limits. A result that changes and changes back between P0 and P2 is confirmed although the shadow is correct, and queue tables do this. Synchronous replication holds open the window that the 100 ms reread covers, so a primary with `synchronous_standby_names` set gets a warning. Rechecks are paid from a budget of 1% of the client statements' primary time, and a candidate the budget can't cover ends unverified. A run with more than 10% of its candidates unverified, or with less than 80% of the reads it could shadow covered, ends in not enough evidence.
+The argument has limits. A result that changes and changes back between P0 and P2 is confirmed although the shadow is correct, and queue tables do this. A commit the primary takes more than about 1.1 s to make visible is confirmed too. Synchronous replication holds open the window that the rereads cover, so a primary with `synchronous_standby_names` set gets a warning. Rechecks are paid from a budget of 1% of the client statements' primary time, and a candidate the budget can't cover ends unverified. A run with more than 10% of its candidates unverified, or with less than 80% of the reads it could shadow covered, ends in not enough evidence.
 
 ## Running it against your databases
 

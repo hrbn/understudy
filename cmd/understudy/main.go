@@ -265,7 +265,7 @@ func assembleShadowPath(cfg config.Config, store *results.Store, budget *recheck
 	round := &recheck.Round{
 		Primary: path.recheckPool, Shadow: shadow.NewRecheckSubmitter(path.admission, clock), Stamper: path.sampler,
 		Budget: budget, Clock: clock, MaxRounds: cfg.Recheck.MaxRounds, Allowed: allowed,
-		ConfirmDelay: cfg.Recheck.ConfirmDelay.Std(),
+		ConfirmDelay: cfg.Recheck.ConfirmDelay.Std(), SecondConfirmDelay: cfg.Recheck.SecondConfirmDelay.Std(),
 	}
 	path.scheduler = recheck.NewScheduler(round, budget, store, clock, recheck.SchedulerConfig{
 		Concurrency: cfg.Recheck.Pool, MaxWait: cfg.Recheck.CandidateMaxWait.Std(),
