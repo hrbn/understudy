@@ -9,6 +9,7 @@ No CPU pinning.
 With the shadow path running: a Postgres 19 shadow on the same host, subscribed to the primary. Statements through the proxy: 2397299 shadowed, 35 skipped, 0 dropped; 0 breaker transitions.
 
 Added latency through the proxy: the median over the runs of (proxy minus direct).
+A negative value means the variation between runs is larger than the proxy's cost, so this host can't measure the cost. The proxy isn't faster than a direct connection.
 
 | Workload | Added p50 ms | Added p99 ms | Added p99.9 ms |
 | --- | --- | --- | --- |

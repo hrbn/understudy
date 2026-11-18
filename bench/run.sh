@@ -218,6 +218,7 @@ median() { sort -n | awk '{ value[NR] = $1 } END { if (NR % 2) printf "%.3f", va
 	echo "With the shadow path running: a Postgres 19 shadow on the same host, subscribed to the primary. Statements through the proxy: $shadow_summary."
 	echo
 	echo "Added latency through the proxy: the median over the runs of (proxy minus direct)."
+	echo "A negative value means the variation between runs is larger than the proxy's cost, so this host can't measure the cost. The proxy isn't faster than a direct connection."
 	echo
 	echo "| Workload | Added p50 ms | Added p99 ms | Added p99.9 ms |"
 	echo "| --- | --- | --- | --- |"

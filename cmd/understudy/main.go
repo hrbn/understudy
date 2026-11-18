@@ -286,7 +286,8 @@ func assembleShadowPath(cfg config.Config, store *results.Store, budget *recheck
 }
 
 // samplerHistory is how many WAL samples the sampler keeps for lag in
-// seconds: 10 minutes at the default 100 ms interval.
+// seconds: 60 seconds when jobs keep it sampling at the default 10 ms
+// interval, longer when they arrive more slowly.
 const samplerHistory = 6000
 
 // startShadowPath loads both catalogs once and starts every background loop.
