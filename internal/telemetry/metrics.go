@@ -3,8 +3,6 @@
 package telemetry
 
 import (
-	"time"
-
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 )
@@ -29,6 +27,8 @@ type Metrics struct {
 	Comparisons        *prometheus.CounterVec
 	Rechecks           *prometheus.CounterVec
 	BudgetSeconds      *prometheus.CounterVec
+	OverheadSeconds    *prometheus.CounterVec
+	OverheadQueries    *prometheus.CounterVec
 	BreakerState       prometheus.Gauge
 	BreakerTransitions *prometheus.CounterVec
 	SubscriptionErrors prometheus.Gauge
@@ -77,7 +77,7 @@ func NewMetrics() *Metrics {
 		}),
 		StatementDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Name: "statement_duration_seconds",
-			Help:    "Statement duration by side.",
+			Help:    "Durations of shadowed statements, by side: the primary's as the proxy measured it, and the shadow worker's.",
 			Buckets: prometheus.ExponentialBuckets(100e-6, 2, 18),
 		}, []string{"side"}),
 		Comparisons: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -88,7 +88,15 @@ func NewMetrics() *Metrics {
 		}, []string{"outcome"}),
 		BudgetSeconds: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Name: "budget_seconds_total",
-			Help: "Recheck budget earned (available) and primary time spent by the proxy (used).",
+			Help: "Recheck budget earned (available) and primary time the rechecks spent (used).",
+		}, []string{"kind"}),
+		OverheadSeconds: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "primary_overhead_seconds_total",
+			Help: "Time the proxy's own queries took on the primary, outside the recheck budget, by kind: sampler, catalog, progress.",
+		}, []string{"kind"}),
+		OverheadQueries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "primary_overhead_queries_total",
+			Help: "The proxy's own queries on the primary, outside the recheck budget, by kind.",
 		}, []string{"kind"}),
 		BreakerState: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Name: "breaker_state",
@@ -107,7 +115,8 @@ func NewMetrics() *Metrics {
 	for _, collector := range []prometheus.Collector{
 		metrics.ForwardDelay, metrics.Sessions, metrics.Statements, metrics.StatementsSeen, metrics.GateJobs, metrics.GateBytes,
 		metrics.ShadowLagBytes, metrics.ShadowLagSeconds, metrics.StatementDuration, metrics.Comparisons,
-		metrics.Rechecks, metrics.BudgetSeconds, metrics.BreakerState, metrics.BreakerTransitions,
+		metrics.Rechecks, metrics.BudgetSeconds, metrics.OverheadSeconds, metrics.OverheadQueries,
+		metrics.BreakerState, metrics.BreakerTransitions,
 		metrics.SubscriptionErrors, metrics.SubscriptionWorker,
 		newSchedulerLatency(delayBuckets),
 		collectors.NewGoCollector(),
@@ -116,15 +125,4 @@ func NewMetrics() *Metrics {
 		registry.MustRegister(collector)
 	}
 	return metrics
-}
-
-// UsageCharger is the model.Charger used until the recheck budget exists
-// (milestone 3): it only adds each charge to budget_seconds_total{kind="used"}.
-type UsageCharger struct {
-	Metrics *Metrics
-}
-
-// Charge adds the duration to the budget's used time, whatever its kind.
-func (c UsageCharger) Charge(_ string, d time.Duration) {
-	c.Metrics.BudgetSeconds.WithLabelValues("used").Add(d.Seconds())
 }

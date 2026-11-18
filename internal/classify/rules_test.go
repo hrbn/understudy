@@ -1,6 +1,7 @@
 package classify
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/hrbn/understudy/internal/catalog"
@@ -95,5 +96,54 @@ func TestNonStandardStrings(t *testing.T) {
 	}
 	if parsed := parseSQL(sql, false); !parsed.isRejected && len(parsed.statements) == 1 {
 		t.Error("standard parse saw one statement")
+	}
+}
+
+func TestNormalizedTextMasksLiterals(t *testing.T) {
+	parsed := parseSQL("SELECT name FROM accounts WHERE id = 42 AND name = 'alice'", false)
+	if len(parsed.statements) != 1 {
+		t.Fatalf("statements = %d", len(parsed.statements))
+	}
+	normalized := parsed.statements[0].normalized
+	if strings.Contains(normalized, "42") || strings.Contains(normalized, "alice") {
+		t.Errorf("normalized = %q still holds a literal", normalized)
+	}
+	// Comments survive Normalize, and applications put identifying data in
+	// them, so they're removed.
+	for _, sql := range []string{
+		"SELECT /* customer: alice@example.com */ name FROM accounts WHERE id = 42",
+		"SELECT name FROM accounts WHERE id = 42 -- customer: alice@example.com",
+		"SELECT name/* customer: alice@example.com */FROM accounts WHERE id = 42",
+		"SELECT name FROM accounts /* a /* nested alice@example.com */ comment */ WHERE id = 42",
+		"-- customer: alice@example.com\nSELECT name FROM accounts WHERE id = 42",
+	} {
+		const want = "SELECT name FROM accounts WHERE id = $1"
+		if normalized := parseSQL(sql, false).statements[0].normalized; normalized != want {
+			t.Errorf("%q normalized to %q, want %q", sql, normalized, want)
+		}
+	}
+	// Normalize leaves the literals of some statements in place. Their text
+	// is refused rather than shown.
+	for _, sql := range []string{
+		"COMMENT ON TABLE accounts IS 'secret'",
+		"COPY accounts FROM '/secret/path'",
+		"CREATE TABLE z (a int DEFAULT 42, b text CHECK (b <> 'secret'))",
+		"PREPARE p AS SELECT name FROM accounts WHERE id = 123456789",
+	} {
+		if normalized := parseSQL(sql, false).statements[0].normalized; normalized != "" {
+			t.Errorf("%q normalized to %q, want no text: it keeps a literal", sql, normalized)
+		}
+	}
+	// The integers Normalize keeps in a SELECT are type modifiers and
+	// positions, which the text keeps.
+	const structural = "SELECT amount::numeric(18,2) FROM accounts WHERE id = 7 ORDER BY 1 LIMIT 10"
+	if normalized := parseSQL(structural, false).statements[0].normalized; normalized != "SELECT amount::numeric(18,2) FROM accounts WHERE id = $1 ORDER BY 1 LIMIT $2" {
+		t.Errorf("%q normalized to %q", structural, normalized)
+	}
+	// Normalize can't lex with standard_conforming_strings off, so a
+	// non-standard statement keeps no text rather than risk a half-masked
+	// literal.
+	if parsed := parseSQL(`SELECT 'it\'s' FROM accounts`, true); parsed.statements[0].normalized != "" {
+		t.Errorf("non-standard statement normalized to %q, want empty", parsed.statements[0].normalized)
 	}
 }

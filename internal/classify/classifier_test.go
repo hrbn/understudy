@@ -288,17 +288,21 @@ func TestFixtureNames(t *testing.T) {
 }
 
 // TestDroppedRecords covers the dropped-record rules: inside a block, a
-// dropped write makes the unit's later reads after_write and taints the
-// session; a dropped autocommit SET also taints it.
+// dropped write makes the unit's earlier reads own_write and later reads
+// after_write, and taints the session; a dropped autocommit SET also taints it.
 func TestDroppedRecords(t *testing.T) {
 	t.Run("write in a block", func(t *testing.T) {
 		h := newHarness(t, loadFixtureCatalog(t))
 		h.run("BEGIN")
 		h.status = 'T'
-		h.expect(h.run("SELECT id FROM accounts"), "shadowed")
+		h.runHeld("SELECT id FROM accounts")
 		h.skipRecord()
 		h.expect(h.run("SELECT id FROM accounts"), "after_write")
-		h.run("COMMIT")
+		// The dropped record could have written any table, so the held
+		// read isn't shadowed.
+		if names := eventNames(h.endBlock("COMMIT")); !slices.Equal(names, []string{"own_write"}) {
+			t.Errorf("COMMIT released %v", names)
+		}
 		h.newUnit('I')
 		h.expect(h.run("SELECT id FROM accounts"), "session_tainted")
 	})
@@ -413,6 +417,40 @@ func TestJob(t *testing.T) {
 	want := []model.Setting{{Name: "search_path", Value: `"app", public`}, {Name: "TimeZone", Value: "Europe/Berlin"}, {Name: "DateStyle", Value: "ISO, MDY"}}
 	if !slices.Equal(job.Query.Settings, want) {
 		t.Errorf("settings = %v, want %v", job.Query.Settings, want)
+	}
+}
+
+func TestShapesAreDescribedOnceWithMaskedSQL(t *testing.T) {
+	h := newHarness(t, loadFixtureCatalog(t))
+	first := h.runRecord(h.statement("SELECT id FROM accounts WHERE id = 7"))
+	second := h.runRecord(h.statement("SELECT id FROM accounts WHERE id = 8"))
+	if first.job == nil || second.job == nil {
+		t.Fatalf("decisions %s and %s, want two jobs", first.name(), second.name())
+	}
+	shape := first.job.Query.Shape
+	if second.job.Query.Shape != shape {
+		t.Fatal("the two statements got different shapes")
+	}
+	described := h.decisions.described(shape)
+	if len(described) != 1 {
+		t.Fatalf("shape described %d times, want once: %q", len(described), described)
+	}
+	if strings.Contains(described[0], "7") || !strings.Contains(described[0], "$1") {
+		t.Errorf("described SQL = %q, want the literal masked as $1", described[0])
+	}
+}
+
+// The report shows a shape's SQL even with values masked, so a comment's
+// contents mustn't reach it.
+func TestDescribedSQLHasNoComments(t *testing.T) {
+	h := newHarness(t, loadFixtureCatalog(t))
+	decision := h.runRecord(h.statement("SELECT id FROM accounts /* user: alice@example.com */ WHERE id = 7 -- req 1234"))
+	if decision.job == nil {
+		t.Fatalf("decision %s, want a job", decision.name())
+	}
+	described := h.decisions.described(decision.job.Query.Shape)
+	if len(described) != 1 || strings.Contains(described[0], "alice") || strings.Contains(described[0], "1234") {
+		t.Errorf("described SQL = %q, want it without the comments", described)
 	}
 }
 

@@ -34,8 +34,12 @@ import (
 // source candidate, and logs what each scenario confirmed, dismissed and
 // left unresolved. Settings:
 //
-//	UNDERSTUDY_M0_SECONDS   length of each scenario (default 20)
-//	UNDERSTUDY_M0_DATA_DIR  if set, CSV results are written there
+//	UNDERSTUDY_M0_SECONDS          length of each scenario (default 20)
+//	UNDERSTUDY_M0_DATA_DIR         if set, CSV results are written there
+//	UNDERSTUDY_M0_SAMPLE_INTERVAL  wal.sample_interval for the stamps (default 100ms)
+//	UNDERSTUDY_M0_POLL_INTERVAL    gate.progress_poll_interval (default 50ms)
+//	UNDERSTUDY_M0_CONFIRM_DELAY    recheck.confirm_delay (default 100ms)
+//	UNDERSTUDY_M0_SECOND_CONFIRM_DELAY recheck.second_confirm_delay (default 1s)
 const (
 	hotRows   = 2000   // ledger ids 1..hotRows are written by the writer
 	coldFirst = 100001 // ledger ids from here on are never written
@@ -96,6 +100,9 @@ type tally struct {
 	candidates       int
 	classCounts      map[outcome.Class]int
 	unresolvedReason map[string]int
+	// lagConfirmations describes each confirmed mismatch in a lag-only
+	// scenario by its rows, so a failure shows which side was ahead.
+	lagConfirmations []string
 	plantedReads     int
 	plantedConfirmed int
 	// plantedUnresolved counts planted reads whose recheck didn't finish,
@@ -178,14 +185,30 @@ func (c *chargeRecorder) total(kind string) time.Duration {
 }
 
 type harness struct {
-	t               *testing.T
-	cluster         *pgtest.Cluster
-	sampler         *wal.Sampler
-	samplerCharges  *chargeRecorder
-	watcherBySource map[string]*ProgressWatcher
-	probes          *probeLog
-	isProbePaused   atomic.Bool
-	scenarioLength  time.Duration
+	t                  *testing.T
+	cluster            *pgtest.Cluster
+	sampler            *wal.Sampler
+	samplerCharges     *chargeRecorder
+	watcherBySource    map[string]*ProgressWatcher
+	probes             *probeLog
+	isProbePaused      atomic.Bool
+	scenarioLength     time.Duration
+	confirmDelay       time.Duration
+	secondConfirmDelay time.Duration
+}
+
+// durationSetting reads a positive duration from the environment.
+func durationSetting(t *testing.T, name string, fallback time.Duration) time.Duration {
+	t.Helper()
+	text := os.Getenv(name)
+	if text == "" {
+		return fallback
+	}
+	value, err := time.ParseDuration(text)
+	if err != nil || value <= 0 {
+		t.Fatalf("%s=%q isn't a positive duration", name, text)
+	}
+	return value
 }
 
 func scenarioLength(t *testing.T) time.Duration {
@@ -214,17 +237,19 @@ func TestRecheckHarness(t *testing.T) {
 	defer cancel()
 
 	h := &harness{
-		t:               t,
-		cluster:         cluster,
-		samplerCharges:  &chargeRecorder{byKind: map[string]time.Duration{}},
-		watcherBySource: map[string]*ProgressWatcher{},
-		probes:          &probeLog{},
-		scenarioLength:  scenarioLength(t),
+		t:                  t,
+		cluster:            cluster,
+		samplerCharges:     &chargeRecorder{byKind: map[string]time.Duration{}},
+		watcherBySource:    map[string]*ProgressWatcher{},
+		confirmDelay:       durationSetting(t, "UNDERSTUDY_M0_CONFIRM_DELAY", 100*time.Millisecond),
+		secondConfirmDelay: durationSetting(t, "UNDERSTUDY_M0_SECOND_CONFIRM_DELAY", time.Second),
+		probes:             &probeLog{},
+		scenarioLength:     scenarioLength(t),
 	}
 	h.sampler = wal.NewSampler(
 		&InsertPositionReader{Connection: pgtest.Connect(t, cluster.PrimaryDSN(t, pgtest.RoleCatalog))},
 		model.RealClock{}, h.samplerCharges,
-		wal.SamplerConfig{Interval: 100 * time.Millisecond, IdleInterval: 10 * time.Second})
+		wal.SamplerConfig{Interval: durationSetting(t, "UNDERSTUDY_M0_SAMPLE_INTERVAL", 100*time.Millisecond), IdleInterval: 10 * time.Second})
 	background.Go(func() { h.sampler.Run(ctx) })
 
 	shadowVersion, err := strconv.Atoi(cluster.QueryShadowValue(t, "SHOW server_version_num"))
@@ -245,7 +270,7 @@ func TestRecheckHarness(t *testing.T) {
 	}
 	sources := []string{"subscription", "slot"}
 	for _, name := range sources {
-		watcher := NewProgressWatcher(newSource[name](), 50*time.Millisecond, time.Second)
+		watcher := NewProgressWatcher(newSource[name](), durationSetting(t, "UNDERSTUDY_M0_POLL_INTERVAL", 50*time.Millisecond), time.Second)
 		h.watcherBySource[name] = watcher
 		background.Go(func() { watcher.Run(ctx) })
 	}
@@ -448,6 +473,9 @@ func (h *harness) runScenario(ctx context.Context, source string, scenario scena
 	for reason, count := range result.unresolvedReason {
 		t.Logf("  unresolved %d: %s", count, reason)
 	}
+	for _, confirmation := range result.lagConfirmations {
+		t.Logf("  confirmed lag-only difference: %s", confirmation)
+	}
 	if scenario.hasPlanted {
 		t.Logf("  planted: %d reads, %d confirmed, %d dismissed, unresolved %v",
 			result.plantedReads, result.plantedConfirmed, result.plantedDismissed, result.plantedUnresolved)
@@ -488,7 +516,7 @@ func plantedFailures(result *tally) []string {
 }
 
 func isQueryFailureReason(reason string) bool {
-	for _, prefix := range []string{"primary recheck failed", "shadow recheck failed", "stamp failed"} {
+	for _, prefix := range []string{"primary recheck failed", "primary confirming reread failed", "primary second confirming reread failed", "shadow recheck failed", "stamp failed"} {
 		if strings.HasPrefix(reason, prefix) {
 			return true
 		}
@@ -634,12 +662,13 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 		StatementTimeout: 5 * time.Second,
 	}
 	round := &recheck.Round{
-		Primary:   &PrimaryQuerier{Runner: JobRunner{Connection: recheckConnection, LockTimeout: time.Second}},
-		Shadow:    shadow,
-		Stamper:   h.sampler,
-		Budget:    budget,
-		Clock:     model.RealClock{},
-		MaxRounds: maxRounds,
+		Primary:      &PrimaryQuerier{Runner: JobRunner{Connection: recheckConnection, LockTimeout: time.Second}},
+		Shadow:       shadow,
+		Stamper:      h.sampler,
+		Budget:       budget,
+		Clock:        model.RealClock{},
+		MaxRounds:    maxRounds,
+		ConfirmDelay: h.confirmDelay, SecondConfirmDelay: h.secondConfirmDelay,
 	}
 	random := rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 	for stopCtx.Err() == nil {
@@ -675,7 +704,7 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 			result.add(func(counts *tally) { counts.firstPassFailed++ })
 			continue
 		}
-		if recheck.SameResult(p0, shadowResult) {
+		if compare.Equal(p0, shadowResult, compare.AllowNone) {
 			result.add(func(counts *tally) {
 				counts.reads++
 				counts.matched++
@@ -689,7 +718,7 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 			})
 			continue
 		}
-		resolution := round.Run(ctx, model.Candidate{Query: picked.query, P0: p0, S: shadowResult, Stamp: stamp})
+		resolution := round.Run(ctx, model.Candidate{Query: picked.query, P0: p0, S: shadowResult, Stamp: stamp}, 0)
 		result.add(func(counts *tally) {
 			counts.reads++
 			counts.candidates++
@@ -701,6 +730,11 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 			counts.rounds += resolution.Rounds
 			if resolution.Class == outcome.Unresolved {
 				counts.unresolvedReason[resolution.Reason]++
+			}
+			if scenario.isLagOnly && resolution.Example != nil {
+				counts.lagConfirmations = append(counts.lagConfirmations, fmt.Sprintf(
+					"%s: P0 %s, S %s, P2 %s (rounds %d)", picked.query.SQL, describeRows(p0),
+					describeRows(resolution.Example.Shadow), describeRows(resolution.Example.Primary), resolution.Rounds))
 			}
 			if picked.isPlanted {
 				counts.plantedReads++
@@ -715,6 +749,22 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 			}
 		})
 	}
+}
+
+// describeRows prints a result's rows, or its SQLSTATE, for a log line.
+func describeRows(result model.Result) string {
+	if result.SQLSTATE.Failed() {
+		return "error " + string(result.SQLSTATE)
+	}
+	rows := make([]string, len(result.Rows))
+	for i, row := range result.Rows {
+		values := make([]string, len(row))
+		for j, value := range row {
+			values[j] = string(value)
+		}
+		rows[i] = "(" + strings.Join(values, ", ") + ")"
+	}
+	return "[" + strings.Join(rows, " ") + "]"
 }
 
 func (t *tally) add(update func(*tally)) {
@@ -920,4 +970,33 @@ func (h *harness) writeCSV(name string, header []string, rows [][]string) {
 		h.t.Fatal(err)
 	}
 	h.t.Logf("wrote %s", path)
+}
+
+// TestPlantedFailuresAcceptQueryFailures checks that a planted read whose
+// recheck query failed counts as rare and acceptable, whichever primary read
+// failed, while one that saw its data change fails the harness. CI once
+// failed on a confirming reread's statement timeout.
+func TestPlantedFailuresAcceptQueryFailures(t *testing.T) {
+	cases := []struct {
+		reason     string
+		shouldPass bool
+	}{
+		{"primary recheck failed with 57014", true},
+		{"primary confirming reread failed with 57014", true},
+		{"primary second confirming reread failed with 57014", true},
+		{"shadow recheck failed with 57014", true},
+		{"stamp failed: context deadline exceeded", true},
+		{"data kept changing", false},
+	}
+	for _, testCase := range cases {
+		result := &tally{
+			plantedReads:      538,
+			plantedConfirmed:  537,
+			plantedUnresolved: map[string]int{testCase.reason: 1},
+		}
+		failures := plantedFailures(result)
+		if isPassing := len(failures) == 0; isPassing != testCase.shouldPass {
+			t.Errorf("%q: failures %v, want passing %v", testCase.reason, failures, testCase.shouldPass)
+		}
+	}
 }

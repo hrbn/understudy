@@ -1,0 +1,141 @@
+# Understudy report
+
+{{if .Interim}}**Interim report.** The run hasn't ended, and these figures will change.
+
+{{end -}}
+Run `{{.Run.ID}}`: primary {{.Run.PrimaryVersion}}, shadow {{.Run.ShadowVersion}}, from {{time .Run.StartedAt}} to {{time .Run.EndedAt}} ({{duration .Run.StartedAt .Run.EndedAt}}).
+
+## Verdict: {{if .IsPass}}pass{{else if .IsFail}}fail{{else if .IsNotEnoughEvidence}}not enough evidence{{else}}{{.Verdict.Result}}{{end}}
+
+{{if .IsPass -}}
+No read was confirmed to differ, no column type changed, and the coverage and unverified limits were met.
+{{else -}}
+{{range .Verdict.Reasons -}}
+{{if eq . "confirmed_mismatch"}}- **Confirmed mismatch.** At least one read returned different results on the shadow, and a recheck against the primary confirmed the difference.
+{{else if eq . "column_shape"}}- **Column shape changed.** At least one read returned columns with a different name or type on the shadow, and `compare.allow_column_shape` doesn't allow the change.
+{{else if eq . "low_coverage"}}- **Low coverage.** {{pct $.Coverage.Fraction}} of reads are in shapes with at least {{$.Verdict.Thresholds.MinSamplesPerShape}} shadowed executions; the minimum is {{pct $.Verdict.Thresholds.MinCoverage}}.
+{{else if eq . "too_many_unverified"}}- **Too many unverified differences.** {{pct $.Candidates.UnverifiedFraction}} of first-pass differences ended without a verified result; the limit is {{pct $.Verdict.Thresholds.MaxUnverifiedFraction}}.
+{{else if eq . "subscription_error"}}- **Subscription error.** The subscription reported an apply error or lost its apply worker, so the shadow may have stopped following the primary.
+{{else}}- {{.}}
+{{end}}{{end -}}
+{{end}}
+The verdict covers only the reads Understudy shadowed: {{count .Counts.Shadowed}} statements, {{pct .Coverage.ShadowedShare}} of the reads it could have compared. Writes, skipped reads and statements from the warm-up{{with index .Run.Settings "run.warmup"}} (the first {{.}}){{end}} aren't part of it.
+{{- if .Verdict.Warnings}}
+
+### Warnings
+{{range .Verdict.Warnings}}
+- {{.}}
+{{- end}}
+{{- end}}
+
+## Coverage
+
+| Reads | Statements |
+| --- | ---: |
+| Eligible | {{count .Coverage.EligibleKind}} |
+| Unknown kind (dropped before classification) | {{count .Coverage.UnknownKind}} |
+| In covered shapes | {{count .Coverage.Covered}} ({{pct .Coverage.Fraction}}) |
+| Shadowed | {{count .Counts.Shadowed}} ({{pct .Coverage.ShadowedShare}}) |
+
+## Rechecks
+
+{{if .Candidates.Total -}}
+{{plural .Candidates.Total "first-pass difference was a recheck candidate" "first-pass differences were recheck candidates"}}; {{count .Candidates.Unverified}} ({{pct .Candidates.UnverifiedFraction}}) ended unverified. Once a shape has a confirmed mismatch, its later candidates aren't rechecked and end as unverified_shape_failing, which doesn't count as unverified.
+
+| Result | Candidates |
+| --- | ---: |
+{{range byCount .Candidates.ByClass}}| {{.Key}} | {{count .Count}} |
+{{end -}}
+{{else -}}
+No first-pass difference needed a recheck.
+{{end}}
+## Confirmed mismatches
+{{if .Mismatches}}
+{{.FailingCount}} {{if eq .FailingCount 1}}shape fails{{else}}shapes fail{{end}}{{if gt .FailingCount .TopN}}; the {{.TopN}} busiest are shown{{end}}.
+{{range .Mismatches}}
+### Shape `{{.Fingerprint}}`
+{{if .SQL}}
+{{fence .SQL}}sql
+{{.SQL}}
+{{fence .SQL}}
+{{end}}
+| Class | Statements |
+| --- | ---: |
+{{range byCount .Classes}}| {{.Key}} | {{count .Count}} |
+{{end}}
+{{- range .Examples}}
+#### Example: {{.Class}}
+{{if .Columns}}
+| Column | Primary | Shadow |
+| --- | --- | --- |
+{{range .Columns}}| {{cell .Name}}{{if .IsChanged}} (changed){{end}} | {{cell .PrimaryType}} | {{cell .ShadowType}} |
+{{end}}
+{{- else}}
+The primary returned {{plural .PrimaryRowCount "row" "rows"}}{{if .PrimarySQLSTATE}} and SQLSTATE {{.PrimarySQLSTATE}}{{end}}; the shadow returned {{plural .ShadowRowCount "row" "rows"}}{{if .ShadowSQLSTATE}} and SQLSTATE {{.ShadowSQLSTATE}}{{end}}.{{if .Truncated}} The rows below are truncated.{{end}}
+{{if .Diff}}
+{{if .Diff.OnlyPrimary}}Only on the primary ({{cell (join .ColumnNames)}}):
+
+{{range .Diff.OnlyPrimary}}- {{cell (row .)}}
+{{end}}
+{{end -}}
+{{if .Diff.OnlyShadow}}Only on the shadow ({{cell (join .ColumnNames)}}):
+
+{{range .Diff.OnlyShadow}}- {{cell (row .)}}
+{{end}}
+{{end -}}
+{{end -}}
+{{end -}}
+{{end -}}
+{{end -}}
+{{else}}
+None.
+{{end}}
+## Busiest skipped shapes
+{{if .SkippedShapes}}
+| Shape | SQL | Skipped | Reasons |
+| --- | --- | ---: | --- |
+{{range .SkippedShapes}}| `{{.Fingerprint}}` | {{if .SQL}}{{cell (code .SQL)}}{{end}} | {{count .Skipped}} | {{range $i, $reason := byCount .Counts.Skipped}}{{if $i}}, {{end}}{{$reason.Key}} {{count $reason.Count}}{{end}} |
+{{end -}}
+{{else}}
+None.
+{{end}}
+## Skipped and dropped statements
+
+{{if or .Counts.Skipped .Counts.Dropped -}}
+| Outcome | Reason | Statements |
+| --- | --- | ---: |
+{{range byCount .Counts.Skipped}}| skipped | {{.Key}} | {{count .Count}} |
+{{end -}}
+{{range byCount .Counts.Dropped}}| dropped | {{.Key}} | {{count .Count}} |
+{{end -}}
+{{else -}}
+None.
+{{end}}
+{{count .Counts.Seen}} statements were seen after the warm-up: {{count .Counts.Shadowed}} shadowed, the rest skipped or dropped. The warm-up saw {{count .Warmup.Seen}}.
+
+## Latency
+
+Durations of shadowed statements after the warm-up. Each figure is the upper bound of the histogram bucket holding that quantile.
+
+| Side | Statements | p50 | p99 | p99.9 |
+| --- | ---: | ---: | ---: | ---: |
+| Primary | {{count (total .Latency.Primary)}} | {{quantile .Latency.Primary 0.5}} | {{quantile .Latency.Primary 0.99}} | {{quantile .Latency.Primary 0.999}} |
+| Shadow | {{count (total .Latency.Shadow)}} | {{quantile .Latency.Shadow 0.5}} | {{quantile .Latency.Shadow 0.99}} | {{quantile .Latency.Shadow 0.999}} |
+
+## Load on the primary
+
+Over the whole run, client statements took {{seconds .PrimaryLoad.ClientSeconds}} on the primary, and the rechecks' reads took {{seconds .PrimaryLoad.RecheckSeconds}} ({{pct .PrimaryLoad.RecheckFraction}} of that){{with index .Run.Settings "recheck.budget_fraction"}}; the budget allows {{fractionText .}}{{end}}. Times are measured by the proxy and include the network round trip.
+{{if .PrimaryLoad.Overhead}}
+The proxy's other queries, which the budget doesn't pay for:
+
+| Query | Count | Per second | Time |
+| --- | ---: | ---: | ---: |
+{{range .PrimaryLoad.Overhead}}| {{.Kind}} | {{count .Queries}} | {{printf "%.2f" .QueriesPerSecond}} | {{seconds .Seconds}} |
+{{end -}}
+{{end}}
+## Settings
+
+| Key | Value |
+| --- | --- |
+{{range .Settings}}| `{{.Key}}` | {{if .Text}}{{cell (code .Text)}}{{end}} |
+{{end -}}

@@ -1,4 +1,4 @@
-# Understudy config for the Compose demo (bench/docker-compose.yml).
+# Understudy config for the Compose demo (deploy/compose/docker-compose.yml).
 #
 # Keys under primary, roles and replication are required. Everything else
 # has a default (internal/config/defaults.go); the values below either

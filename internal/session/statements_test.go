@@ -125,3 +125,48 @@ func TestExecuteOnSQLCursorIsMarkedCursor(t *testing.T) {
 		t.Fatalf("records = %+v", statements)
 	}
 }
+
+// An Execute that returns no rows sends no DataRow. Its columns come from
+// the portal's Describe, so an empty result is compared like any other:
+// it's where a row count difference shows when the shadow returns rows.
+func TestEmptyExecuteResultKeepsTheDescribedColumns(t *testing.T) {
+	fixture := newObserverFixture(t).ready()
+	fixture.client(
+		&pgproto3.Parse{Query: "SELECT id, name FROM customers WHERE name BETWEEN $1 AND $2"},
+		&pgproto3.Bind{Parameters: [][]byte{[]byte("a"), []byte("B")}},
+		&pgproto3.Describe{ObjectType: 'P'},
+		&pgproto3.Execute{},
+		&pgproto3.Parse{Query: "INSERT INTO entries (amount) VALUES ($1)"},
+		&pgproto3.Bind{Parameters: [][]byte{[]byte("1.5")}},
+		&pgproto3.Describe{ObjectType: 'P'},
+		&pgproto3.Execute{},
+		&pgproto3.Sync{},
+	)
+	fixture.server(
+		&pgproto3.ParseComplete{}, &pgproto3.BindComplete{},
+		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+			{Name: []byte("id"), DataTypeOID: 20, DataTypeSize: 8, TypeModifier: -1},
+			{Name: []byte("name"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1},
+		}},
+		complete("SELECT 0"),
+		&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, &pgproto3.NoData{},
+		complete("INSERT 0 1"),
+		readyFor('I'),
+	)
+	fixture.expectObserving()
+
+	statements := fixture.statements()
+	if len(statements) != 2 {
+		t.Fatalf("%d records", len(statements))
+	}
+	empty := statements[0]
+	if len(empty.Columns) != 2 || empty.Columns[1].Name != "name" {
+		t.Errorf("empty SELECT columns = %+v, want the described id and name", empty.Columns)
+	}
+	if empty.Digest.RowCount != 0 {
+		t.Errorf("empty SELECT row count = %d", empty.Digest.RowCount)
+	}
+	if insert := statements[1]; insert.Columns != nil {
+		t.Errorf("INSERT with NoData has columns %+v", insert.Columns)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hrbn/understudy/internal/model"
 	"github.com/hrbn/understudy/internal/outcome"
@@ -103,10 +104,16 @@ type Example struct {
 // Shape is everything kept about one query shape.
 type Shape struct {
 	Fingerprint string
-	Counts      Counts
-	Warmup      Counts
-	Classes     map[outcome.Class]int64
-	Examples    map[outcome.Class][]Example
+	// SQL is the shape's normalized statement, literals replaced by $n, cut
+	// to maxShapeSQLBytes. It's empty for UnknownShape and OtherShape.
+	SQL     string
+	Counts  Counts
+	Warmup  Counts
+	Classes map[outcome.Class]int64
+	// WarmupClasses are the classes recorded during the warm-up, which the
+	// verdict ignores.
+	WarmupClasses map[outcome.Class]int64
+	Examples      map[outcome.Class][]Example
 }
 
 // Config holds the store's limits.
@@ -133,6 +140,8 @@ type Store struct {
 	exampleBytes      int
 	isSubscriptionBad bool
 	warnings          []string
+	primaryLatency    Histogram
+	shadowLatency     Histogram
 }
 
 // NewStore returns an empty store. metrics may be nil in tests.
@@ -143,9 +152,13 @@ func NewStore(config Config, clock model.Clock, metrics *telemetry.Metrics) *Sto
 	return &Store{
 		config: config, clock: clock, metrics: metrics,
 		run: newCounts(), warmup: newCounts(),
-		shapes: map[string]*Shape{},
+		shapes:         map[string]*Shape{},
+		primaryLatency: NewHistogram(), shadowLatency: NewHistogram(),
 	}
 }
+
+// WarmupEnds returns when the warm-up ends; zero means no warm-up.
+func (s *Store) WarmupEnds() time.Time { return s.config.WarmupEnds }
 
 func (s *Store) isWarmup() bool {
 	return !s.config.WarmupEnds.IsZero() && s.clock.Now().Before(s.config.WarmupEnds)
@@ -196,12 +209,17 @@ func reasonLabel(result outcome.Outcome, reason outcome.Reason) string {
 }
 
 // Class records a comparison class for a shadowed statement or a
-// candidate, with an example for a class that keeps one. It increments no
+// candidate, with an example for a class that keeps one. Classes recorded
+// during the warm-up are counted apart and keep no example. It increments no
 // metric: the dispatcher and the recheck count comparisons and rechecks.
 func (s *Store) Class(shape string, class outcome.Class, example *model.Example) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	entry := s.shapeLocked(shape)
+	if s.isWarmup() {
+		entry.WarmupClasses[class]++
+		return
+	}
 	entry.Classes[class]++
 	if example == nil || len(entry.Examples[class]) >= s.config.ExamplesPerClass {
 		return
@@ -216,6 +234,50 @@ func (s *Store) Class(shape string, class outcome.Class, example *model.Example)
 	kept.IsTruncated = kept.IsTruncated || kept.Primary.Truncated || kept.Shadow.Truncated
 	s.exampleBytes += size
 	entry.Examples[class] = append(entry.Examples[class], kept)
+}
+
+// maxShapeSQLBytes bounds the SQL kept per shape, so a shape with a huge
+// IN list can't fill the report.
+const maxShapeSQLBytes = 2048
+
+// DescribeShape records a shape's normalized SQL the first time it's
+// given. The classifier calls it before the shape's first outcome.
+func (s *Store) DescribeShape(fingerprint, sql string) {
+	if fingerprint == "" || sql == "" {
+		return
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	entry := s.shapeLocked(fingerprint)
+	if entry.Fingerprint != fingerprint || entry.SQL != "" {
+		return
+	}
+	entry.SQL = cutSQL(sql)
+}
+
+// cutSQL cuts sql to maxShapeSQLBytes on a character boundary.
+func cutSQL(sql string) string {
+	if len(sql) <= maxShapeSQLBytes {
+		return sql
+	}
+	end := maxShapeSQLBytes
+	for end > 0 && !utf8.RuneStart(sql[end]) {
+		end--
+	}
+	return sql[:end] + "…"
+}
+
+// ObserveLatency records the primary's and the shadow's durations for one
+// shadowed statement. The warm-up isn't recorded, so the report's latency
+// figures cover the steady state only.
+func (s *Store) ObserveLatency(primary, shadow time.Duration) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.isWarmup() {
+		return
+	}
+	s.primaryLatency.Observe(primary)
+	s.shadowLatency.Observe(shadow)
 }
 
 func rowBytes(rows [][][]byte) int {
@@ -246,7 +308,8 @@ func (s *Store) shapeLocked(fingerprint string) *Shape {
 	entry := &Shape{
 		Fingerprint: fingerprint,
 		Counts:      newCounts(), Warmup: newCounts(),
-		Classes: map[outcome.Class]int64{}, Examples: map[outcome.Class][]Example{},
+		Classes: map[outcome.Class]int64{}, WarmupClasses: map[outcome.Class]int64{},
+		Examples: map[outcome.Class][]Example{},
 	}
 	s.shapes[fingerprint] = entry
 	return entry
@@ -298,6 +361,10 @@ type Summary struct {
 	Shapes               []Shape
 	Warnings             []string
 	HasSubscriptionError bool
+	// PrimaryLatency and ShadowLatency are the durations of shadowed
+	// statements after the warm-up.
+	PrimaryLatency Histogram
+	ShadowLatency  Histogram
 }
 
 // Summary copies the store's contents, with shapes sorted by fingerprint.
@@ -307,15 +374,17 @@ func (s *Store) Summary() Summary {
 	summary := Summary{
 		Run: s.run.clone(), Warmup: s.warmup.clone(), Total: newCounts(),
 		Warnings: slices.Clone(s.warnings), HasSubscriptionError: s.isSubscriptionBad,
+		PrimaryLatency: s.primaryLatency.clone(), ShadowLatency: s.shadowLatency.clone(),
 	}
 	summary.Total.add(s.run)
 	summary.Total.add(s.warmup)
 	for _, fingerprint := range slices.Sorted(maps.Keys(s.shapes)) {
 		entry := s.shapes[fingerprint]
 		copied := Shape{
-			Fingerprint: entry.Fingerprint,
-			Counts:      entry.Counts.clone(), Warmup: entry.Warmup.clone(),
-			Classes: maps.Clone(entry.Classes), Examples: map[outcome.Class][]Example{},
+			Fingerprint: entry.Fingerprint, SQL: entry.SQL,
+			Counts: entry.Counts.clone(), Warmup: entry.Warmup.clone(),
+			Classes: maps.Clone(entry.Classes), WarmupClasses: maps.Clone(entry.WarmupClasses),
+			Examples: map[outcome.Class][]Example{},
 		}
 		for class, examples := range entry.Examples {
 			copied.Examples[class] = slices.Clone(examples)

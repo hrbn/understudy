@@ -69,15 +69,18 @@ type Config struct {
 	} `yaml:"shadow"`
 
 	Recheck struct {
-		LockTimeout       Duration `yaml:"lock_timeout"`
-		Pool              int      `yaml:"pool"`
-		BudgetFraction    float64  `yaml:"budget_fraction"`
-		BudgetWindow      Duration `yaml:"budget_window"`
-		MaxRounds         int      `yaml:"max_rounds"`
-		TimeoutFactor     int      `yaml:"timeout_factor"`
-		MinTimeout        Duration `yaml:"min_timeout"`
-		CandidateMaxWait  Duration `yaml:"candidate_max_wait"`
-		MaxCandidateBytes ByteSize `yaml:"max_candidate_bytes"`
+		LockTimeout        Duration `yaml:"lock_timeout"`
+		Pool               int      `yaml:"pool"`
+		BudgetFraction     float64  `yaml:"budget_fraction"`
+		BudgetWindow       Duration `yaml:"budget_window"`
+		MaxRounds          int      `yaml:"max_rounds"`
+		ConfirmDelay       Duration `yaml:"confirm_delay"`
+		SecondConfirmDelay Duration `yaml:"second_confirm_delay"`
+		TimeoutFactor      int      `yaml:"timeout_factor"`
+		MinTimeout         Duration `yaml:"min_timeout"`
+		CandidateMaxWait   Duration `yaml:"candidate_max_wait"`
+		MaxCandidateBytes  ByteSize `yaml:"max_candidate_bytes"`
+		ChurnLimit         int      `yaml:"churn_limit"`
 	} `yaml:"recheck"`
 
 	Compare struct {
@@ -109,6 +112,7 @@ type Config struct {
 		CacheEntries     int      `yaml:"cache_entries"`
 		WorkerChannel    int      `yaml:"worker_channel"`
 		MaxInflightBytes ByteSize `yaml:"max_inflight_bytes"`
+		MaxHeldBytes     ByteSize `yaml:"max_held_bytes"`
 		DeniedViews      []string `yaml:"denied_views"`
 		AllowedFunctions []string `yaml:"allowed_functions"`
 	} `yaml:"classify"`
@@ -297,7 +301,8 @@ func (c Config) Validate() error {
 		"wal.idle_sample_interval": c.WAL.IdleSampleInterval, "shadow.statement_timeout": c.Shadow.StatementTimeout,
 		"shadow.lock_timeout": c.Shadow.LockTimeout, "recheck.lock_timeout": c.Recheck.LockTimeout,
 		"recheck.budget_window": c.Recheck.BudgetWindow, "recheck.min_timeout": c.Recheck.MinTimeout,
-		"recheck.candidate_max_wait": c.Recheck.CandidateMaxWait, "breaker.window": c.Breaker.Window,
+		"recheck.candidate_max_wait": c.Recheck.CandidateMaxWait,
+		"recheck.confirm_delay":      c.Recheck.ConfirmDelay, "breaker.window": c.Breaker.Window,
 		"breaker.open_period": c.Breaker.OpenPeriod, "breaker.max_open_period": c.Breaker.MaxOpenPeriod,
 		"catalog.refresh": c.Catalog.Refresh, "catalog.query_timeout": c.Catalog.QueryTimeout,
 		"preflight.subscription_poll": c.Preflight.SubscriptionPoll, "drain.deadline": c.Drain.Deadline,
@@ -307,6 +312,25 @@ func (c Config) Validate() error {
 		if durations[key] <= 0 {
 			problems = append(problems, key+" must be positive")
 		}
+	}
+	counts := map[string]int{
+		"shadow.workers": c.Shadow.Workers, "recheck.pool": c.Recheck.Pool,
+		"recheck.max_rounds": c.Recheck.MaxRounds, "recheck.timeout_factor": c.Recheck.TimeoutFactor,
+		"recheck.churn_limit": c.Recheck.ChurnLimit,
+	}
+	for _, key := range slices.Sorted(maps.Keys(counts)) {
+		if counts[key] <= 0 {
+			problems = append(problems, key+" must be positive")
+		}
+	}
+	if c.Classify.MaxHeldBytes <= 0 {
+		problems = append(problems, "classify.max_held_bytes must be positive")
+	}
+	if c.Recheck.BudgetFraction <= 0 || c.Recheck.BudgetFraction > 1 {
+		problems = append(problems, "recheck.budget_fraction must be above 0 and at most 1")
+	}
+	if c.Recheck.SecondConfirmDelay < 0 {
+		problems = append(problems, "recheck.second_confirm_delay must not be negative")
 	}
 	if c.Run.Duration < 0 {
 		problems = append(problems, "run.duration must not be negative")

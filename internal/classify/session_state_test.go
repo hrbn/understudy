@@ -23,9 +23,12 @@ func TestTransactionStates(t *testing.T) {
 		h.reported = []model.Setting{{Name: "TimeZone", Value: "Europe/Berlin"}}
 		h.run("BEGIN")
 		h.status = 'T'
-		h.expect(h.run(readAccounts), "shadowed")
+		h.runHeld(readAccounts)
 		h.expect(h.run("SET TimeZone = 'UTC'"), "not_select")
-		h.expect(h.run(readAccounts), "shadowed")
+		h.runHeld(readAccounts)
+		if names := eventNames(h.endBlock("COMMIT")); !slices.Equal(names, []string{"shadowed", "shadowed"}) {
+			t.Errorf("COMMIT released %v", names)
+		}
 	})
 	dirtying := map[string]string{
 		"write":       "UPDATE accounts SET id = id",
@@ -51,7 +54,7 @@ func TestTransactionStates(t *testing.T) {
 		h.run("BEGIN")
 		h.status = 'T'
 		h.expect(h.run("SELECT id FROM accounts FOR UPDATE"), "locking_read")
-		h.expect(h.run(readAccounts), "shadowed")
+		h.expect(h.decideInBlock(readAccounts), "shadowed")
 	})
 	t.Run("failed and back to idle after rollback", func(t *testing.T) {
 		h := newHarness(t, loadFixtureCatalog(t))
@@ -70,9 +73,10 @@ func TestTransactionStates(t *testing.T) {
 	})
 	t.Run("a write in a multi-statement query dirties the rest", func(t *testing.T) {
 		h := newHarness(t, loadFixtureCatalog(t))
+		// The first read is held until the Query's implicit transaction
+		// ends, so its decision comes last.
 		events := h.runQuery("SELECT id FROM accounts; DELETE FROM audit_log; SELECT id FROM accounts", 3)
-		names := []string{events[0].name(), events[1].name(), events[2].name()}
-		if !slices.Equal(names, []string{"shadowed", "not_select", "after_write"}) {
+		if names := eventNames(events); !slices.Equal(names, []string{"not_select", "after_write", "shadowed"}) {
 			t.Errorf("decisions = %v", names)
 		}
 	})
@@ -319,7 +323,7 @@ func TestIsolation(t *testing.T) {
 				h.run(sql)
 				h.status = 'T'
 			}
-			h.expect(h.run(readAccounts), test.want)
+			h.expect(h.decideInBlock(readAccounts), test.want)
 		})
 	}
 	t.Run("session default in a block taints", func(t *testing.T) {

@@ -91,6 +91,7 @@ const (
 	LimitNotUnique
 	SessionTainted
 	AfterWrite
+	OwnWrite
 	Isolation
 	FailedTransaction
 	BinaryCustomType
@@ -107,6 +108,7 @@ const (
 	PermissionDenied
 	WriteBlocked
 	ClassifierBacklog
+	HoldFull
 	QueueFull
 	LagExceededGateWindow
 	BreakerOpen
@@ -148,6 +150,7 @@ var reasons = map[Reason]reasonInfo{
 	LimitNotUnique:            {"limit_not_unique", Skipped},
 	SessionTainted:            {"session_tainted", Skipped},
 	AfterWrite:                {"after_write", Skipped},
+	OwnWrite:                  {"own_write", Skipped},
 	Isolation:                 {"isolation", Skipped},
 	FailedTransaction:         {"failed_transaction", Skipped},
 	BinaryCustomType:          {"binary_custom_type", Skipped},
@@ -164,6 +167,7 @@ var reasons = map[Reason]reasonInfo{
 	PermissionDenied:          {"permission_denied", Skipped},
 	WriteBlocked:              {"write_blocked", Skipped},
 	ClassifierBacklog:         {"classifier_backlog", Dropped},
+	HoldFull:                  {"hold_full", Dropped},
 	QueueFull:                 {"queue_full", Dropped},
 	LagExceededGateWindow:     {"lag_exceeded_gate_window", Dropped},
 	BreakerOpen:               {"breaker_open", Dropped},
@@ -215,6 +219,10 @@ const (
 	Unresolved
 	UnverifiedBudget
 	UnverifiedShapeFailing
+	// UnverifiedChurning is a candidate of a shape whose rechecks kept
+	// ending unresolved because its data kept changing, so the scheduler
+	// stopped spending budget on it.
+	UnverifiedChurning
 )
 
 // Effect is a class's effect on the run's verdict.
@@ -247,6 +255,7 @@ var classes = map[Class]classInfo{
 	Unresolved:             {"unresolved", EffectConfidence, true},
 	UnverifiedBudget:       {"unverified_budget", EffectConfidence, true},
 	UnverifiedShapeFailing: {"unverified_shape_failing", EffectNone, false},
+	UnverifiedChurning:     {"unverified_churning", EffectConfidence, true},
 }
 
 var classNames = func() map[Class]string {
@@ -264,6 +273,19 @@ func (c Class) Effect() Effect { return classes[c].effect }
 
 // Unverified reports whether the class counts toward the unverified fraction.
 func (c Class) Unverified() bool { return classes[c].unverified }
+
+// IsCandidateEnding reports whether the class is how a recheck candidate
+// ended. The first pass decides Match, Representation and Column shape
+// itself; every other class comes from the recheck or the scheduler, and
+// all of them are the denominator of the unverified fraction.
+func (c Class) IsCandidateEnding() bool {
+	switch c {
+	case Match, Representation, ColumnShape:
+		return false
+	}
+	_, isKnown := classes[c]
+	return isKnown
+}
 
 // MarshalJSON writes the value as its name.
 func (c Class) MarshalJSON() ([]byte, error) { return marshal(classNames, c) }

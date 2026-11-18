@@ -84,7 +84,10 @@ func (d *Dispatcher) Dispatch(job model.Job, result model.Result, err error) {
 		return
 	}
 	d.outcomes.Outcome(shape, outcome.Eligible, outcome.Shadowed, 0)
+	d.outcomes.ObserveLatency(job.P0.Duration, result.Duration)
 	if d.metrics != nil {
+		d.metrics.StatementDuration.WithLabelValues("primary").Observe(job.P0.Duration.Seconds())
+		d.metrics.StatementDuration.WithLabelValues("shadow").Observe(result.Duration.Seconds())
 		label := decision.Result.String()
 		if decision.Result == compare.Match && decision.Class == outcome.Representation {
 			label = "representation"

@@ -1,0 +1,14 @@
+# The proxy image. pg_query_go is cgo, so the build needs a C toolchain and
+# the runtime image needs glibc.
+FROM golang:1.27-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/understudy ./cmd/understudy
+
+FROM gcr.io/distroless/base-debian12:nonroot
+COPY --from=build /out/understudy /usr/local/bin/understudy
+EXPOSE 6432 9187
+HEALTHCHECK --interval=2s --retries=30 CMD ["/usr/local/bin/understudy", "-healthcheck", "http://127.0.0.1:9187/readyz"]
+ENTRYPOINT ["/usr/local/bin/understudy"]

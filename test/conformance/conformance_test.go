@@ -30,6 +30,7 @@ func TestConformance(t *testing.T) {
 	proxy := pgtest.StartProxy(t, cluster, nil)
 
 	t.Run("pgx", func(t *testing.T) { testPgx(t, cluster, proxy) })
+	t.Run("psycopg", func(t *testing.T) { testPsycopg(t, cluster, proxy) })
 	t.Run("psql", func(t *testing.T) { testPSQLSession(t, cluster, proxy) })
 	t.Run("pgbench", func(t *testing.T) { testPgbench(t, cluster, proxy) })
 }
@@ -167,7 +168,8 @@ func parentTest(name string) string {
 	return name
 }
 
-// expectedFailures reads "package TestName  # reason" lines.
+// expectedFailures reads one test per line, "package TestName  # reason"
+// for pgx and "tests/file.py::test_name  # reason" for psycopg.
 func expectedFailures(t *testing.T, file string) map[string]bool {
 	t.Helper()
 	data, err := os.ReadFile(file)
@@ -179,8 +181,8 @@ func expectedFailures(t *testing.T, file string) map[string]bool {
 		if index := strings.Index(line, "#"); index >= 0 {
 			line = line[:index]
 		}
-		if fields := strings.Fields(line); len(fields) == 2 {
-			expected[fields[0]+" "+fields[1]] = true
+		if fields := strings.Fields(line); len(fields) > 0 {
+			expected[strings.Join(fields, " ")] = true
 		}
 	}
 	return expected
@@ -240,4 +242,80 @@ func testPgbench(t *testing.T, cluster *pgtest.Cluster, proxy *pgtest.Proxy) {
 		t.Fatalf("pgbench.sh exited %d:\n%s", exitCode, output)
 	}
 	t.Logf("%s", output)
+}
+
+// pythonImage runs run-psycopg.sh; psycopg 3.3 needs Python 3.10 or later.
+const pythonImage = "python:3.13-slim"
+
+// pytestSummary matches pytest's last line, such as "3 failed, 2950 passed,
+// 120 skipped, 4 xfailed in 301.20s".
+var pytestSummary = regexp.MustCompile(`(?m)^=*\s*((?:\d+ \w+(?:, )?)+) in [\d.]+s`)
+
+// psycopgRun is the outcome of one run of psycopg's tests.
+type psycopgRun struct {
+	failed  []string
+	summary string
+	output  string
+}
+
+// runPsycopgSuite runs run-psycopg.sh in a python container on the host
+// network against dsn.
+func runPsycopgSuite(t *testing.T, cluster *pgtest.Cluster, dsn string) psycopgRun {
+	t.Helper()
+	script, err := os.ReadFile(filepath.Join(pgtest.RepoRoot(), "test", "conformance", "run-psycopg.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []pgtest.ContainerFile{
+		{Path: "/ca.crt", Data: cluster.CAData(t)},
+		{Path: "/conformance/run-psycopg.sh", Data: script},
+	}
+	output, exitCode := pgtest.RunImageOnHostNetwork(t, pythonImage, 30*time.Minute, files,
+		"bash", "/conformance/run-psycopg.sh", cluster.ContainerDSN(dsn, "/ca.crt"))
+	if exitCode != 0 {
+		t.Fatalf("run-psycopg.sh exited %d:\n%s", exitCode, output)
+	}
+	match := pytestSummary.FindStringSubmatch(output)
+	if match == nil {
+		t.Fatalf("no pytest summary in the output:\n%s", output)
+	}
+	run := psycopgRun{summary: match[1], output: output}
+	for line := range strings.Lines(output) {
+		for _, prefix := range []string{"FAILED ", "ERROR "} {
+			if name, isResult := strings.CutPrefix(line, prefix); isResult {
+				name, _, _ = strings.Cut(strings.TrimSpace(name), " - ")
+				run.failed = append(run.failed, name)
+			}
+		}
+	}
+	return run
+}
+
+// testPsycopg runs psycopg's tests directly against the primary and then
+// through the proxy. As for pgx, a failure counts against the proxy only
+// when it fails through the proxy, passes directly, and isn't in
+// expected-failures-psycopg.txt.
+func testPsycopg(t *testing.T, cluster *pgtest.Cluster, proxy *pgtest.Proxy) {
+	direct := runPsycopgSuite(t, cluster, cluster.PrimaryDSN(t, ""))
+	proxied := runPsycopgSuite(t, cluster, proxy.DSN(""))
+	expected := expectedFailures(t, "expected-failures-psycopg.txt")
+	t.Logf("psycopg directly: %s", direct.summary)
+	t.Logf("psycopg through the proxy: %s", proxied.summary)
+	for _, name := range proxied.failed {
+		switch {
+		case slices.Contains(direct.failed, name):
+			t.Logf("fails directly too: %s", name)
+		case expected[name]:
+		default:
+			t.Errorf("unexpected failure: %s", name)
+		}
+	}
+	for name := range expected {
+		if !slices.Contains(proxied.failed, name) {
+			t.Logf("expected failure now passes; remove it from the list: %s", name)
+		}
+	}
+	if t.Failed() {
+		t.Logf("pytest output through the proxy:\n%s", proxied.output)
+	}
 }
