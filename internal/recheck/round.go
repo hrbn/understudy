@@ -77,6 +77,18 @@ type Round struct {
 func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
 	primaryResult, shadowResult := candidate.P0, candidate.S
 	var resolution Resolution
+	// A first pass that failed for a reason other than the query itself (a
+	// timeout, a lock, a lost connection) says nothing about the data, so it
+	// can't be confirmed. Dispatch shouldn't offer one; this guards the
+	// verdict if it does.
+	for _, firstPass := range []struct {
+		side   string
+		result model.Result
+	}{{"primary", primaryResult}, {"shadow", shadowResult}} {
+		if isInfrastructureFailure(firstPass.result) {
+			return r.end(resolution, outcome.Unresolved, "first "+firstPass.side+" read failed with "+string(firstPass.result.SQLSTATE))
+		}
+	}
 	for round := 1; round <= r.MaxRounds; round++ {
 		resolution.Rounds = round
 		if !r.Budget.TryAcquire(primaryResult.Duration) {
@@ -92,7 +104,7 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
 		if err != nil {
 			return r.end(resolution, outcome.Unresolved, "primary recheck failed: "+err.Error())
 		}
-		if confirming.SQLSTATE.Failed() && compare.Classify(confirming.SQLSTATE) != compare.QueryError {
+		if isInfrastructureFailure(confirming) {
 			return r.end(resolution, outcome.Unresolved, "primary recheck failed with "+string(confirming.SQLSTATE))
 		}
 
@@ -116,7 +128,7 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
 		if err != nil {
 			return r.end(resolution, outcome.Unresolved, "shadow recheck failed: "+err.Error())
 		}
-		if nextShadow.SQLSTATE.Failed() && compare.Classify(nextShadow.SQLSTATE) != compare.QueryError {
+		if isInfrastructureFailure(nextShadow) {
 			return r.end(resolution, outcome.Unresolved, "shadow recheck failed with "+string(nextShadow.SQLSTATE))
 		}
 		if SameResult(nextShadow, confirming) {
@@ -125,6 +137,12 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
 		primaryResult, shadowResult = confirming, nextShadow
 	}
 	return r.end(resolution, outcome.Unresolved, "data kept changing")
+}
+
+// isInfrastructureFailure reports a failed read whose error isn't the
+// query's own (division by zero and the like are compared as results).
+func isInfrastructureFailure(result model.Result) bool {
+	return result.SQLSTATE.Failed() && compare.Classify(result.SQLSTATE) != compare.QueryError
 }
 
 func (r *Round) end(resolution Resolution, class outcome.Class, reason string) Resolution {

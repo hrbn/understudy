@@ -7,7 +7,7 @@ PG_SHADOW_VERSION  ?= 19
 
 export PG_PRIMARY_VERSION PG_SHADOW_VERSION
 
-.PHONY: build test fuzz lint it
+.PHONY: build test fuzz lint it conformance bench
 
 build:
 	$(GO) build ./...
@@ -27,7 +27,17 @@ fuzz:
 	done
 
 lint:
-	golangci-lint run --build-tags integration
+	golangci-lint run --build-tags integration,conformance
 
 it:
 	$(GO) test -tags integration -timeout 60m -count 1 ./...
+
+# pgx's tests, a psql session and pgbench through the proxy (design item 78).
+# Needs Docker, git and network access to clone pgx.
+conformance:
+	$(GO) test -tags conformance -timeout 60m -count 1 -v ./test/conformance/
+
+# Latency added by the proxy (design item 86): writes docs/benchmarks.md.
+# About 45 minutes with the defaults; see bench/run.sh for the settings.
+bench:
+	bench/run.sh
