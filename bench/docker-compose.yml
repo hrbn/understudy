@@ -1,0 +1,28 @@
+# Primary for the milestone 1 latency benchmark (bench/run.sh). TLS on,
+# wal_level=logical, no shadow. run.sh creates ./work/certs first.
+name: understudy-bench
+
+services:
+  primary:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: bench
+      POSTGRES_DB: bench
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=512MB
+    ports:
+      - "127.0.0.1:${BENCH_PRIMARY_PORT:-55432}:5432"
+    volumes:
+      - ${BENCH_WORK:?set BENCH_WORK}/certs:/certs:ro
+      - ./tls-init.sh:/docker-entrypoint-initdb.d/00-tls.sh:ro
+    healthcheck:
+      # TCP: the init-time server listens only on the socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d bench"]
+      interval: 1s
+      retries: 60

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"time"
 
 	"github.com/hrbn/understudy/internal/outcome"
@@ -37,4 +38,26 @@ type CandidateSink interface {
 type Example struct {
 	Primary Result
 	Shadow  Result
+}
+
+// RecordSink receives statement records from sessions. Send never blocks: it
+// returns false when the record was dropped (a full channel or the in-flight
+// byte limit), and the session counts it as dropped with
+// classifier_backlog. SendFinal delivers the end-of-session record and may
+// wait, until ctx ends.
+type RecordSink interface {
+	Send(record StatementRecord) bool
+	SendFinal(ctx context.Context, record StatementRecord)
+}
+
+// Drainer is a session that can be asked to close at its next idle point,
+// and to close regardless at the deadline.
+type Drainer interface {
+	Drain(deadline time.Time)
+}
+
+// SessionRegistry tracks live sessions for drain.
+type SessionRegistry interface {
+	Add(id uint64, session Drainer)
+	Remove(id uint64)
 }

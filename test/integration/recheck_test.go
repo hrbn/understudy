@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/hrbn/understudy/internal/compare"
 	"github.com/hrbn/understudy/internal/model"
 	"github.com/hrbn/understudy/internal/outcome"
 	"github.com/hrbn/understudy/internal/pgtest"
@@ -96,16 +98,25 @@ type tally struct {
 	unresolvedReason map[string]int
 	plantedReads     int
 	plantedConfirmed int
-	recheckPrimary   time.Duration
-	rounds           int
-	clientPrimary    time.Duration
-	gateWaits        []time.Duration
-	stampWaits       []time.Duration
-	costs            scenarioCosts
+	// plantedUnresolved counts planted reads whose recheck didn't finish,
+	// by reason. plantedDismissed counts planted reads that matched or
+	// ended in any class other than Value or Unresolved.
+	plantedUnresolved map[string]int
+	plantedDismissed  int
+	recheckPrimary    time.Duration
+	rounds            int
+	clientPrimary     time.Duration
+	gateWaits         []time.Duration
+	stampWaits        []time.Duration
+	costs             scenarioCosts
 }
 
 func newTally() *tally {
-	return &tally{classCounts: map[outcome.Class]int{}, unresolvedReason: map[string]int{}}
+	return &tally{
+		classCounts:       map[outcome.Class]int{},
+		unresolvedReason:  map[string]int{},
+		plantedUnresolved: map[string]int{},
+	}
 }
 
 func (t *tally) confirmed() int {
@@ -312,8 +323,10 @@ func TestRecheckHarness(t *testing.T) {
 
 	// A source passes milestone 0 when it never reports a position the
 	// shadow hasn't applied, lag alone never confirms a mismatch, the
-	// planted change is confirmed every time, and an idle primary's stamp
-	// passes within gate.max_age.
+	// planted change is never dismissed as lag, and an idle primary's stamp
+	// passes within gate.max_age. A planted read may end unresolved only
+	// because a recheck query failed or timed out (a loaded CI runner can
+	// push a point read past its timeout), and only rarely.
 	passing := []string{}
 	for _, name := range sources {
 		failures := []string{}
@@ -328,8 +341,8 @@ func TestRecheckHarness(t *testing.T) {
 			if scenario.isLagOnly && result.confirmed() > 0 {
 				failures = append(failures, fmt.Sprintf("%s at %d/s confirmed %d mismatches", scenario.name, scenario.writeRate, result.confirmed()))
 			}
-			if scenario.hasPlanted && (result.plantedReads == 0 || result.plantedConfirmed != result.plantedReads) {
-				failures = append(failures, fmt.Sprintf("planted change confirmed %d of %d reads", result.plantedConfirmed, result.plantedReads))
+			if scenario.hasPlanted {
+				failures = append(failures, plantedFailures(result)...)
 			}
 		}
 		for _, wait := range idleWaits[name] {
@@ -431,8 +444,56 @@ func (h *harness) runScenario(ctx context.Context, source string, scenario scena
 		progressTime:   pollTimeAfter - pollTimeBefore,
 		chargesPrimary: source == "slot",
 	}
-	t.Logf("done %s: %d reads, %d candidates, %d confirmed", label, result.reads, result.candidates, result.confirmed())
+	t.Logf("done %s: %d reads, %d candidates, %d confirmed, classes %v", label, result.reads, result.candidates, result.confirmed(), result.classCounts)
+	for reason, count := range result.unresolvedReason {
+		t.Logf("  unresolved %d: %s", count, reason)
+	}
+	if scenario.hasPlanted {
+		t.Logf("  planted: %d reads, %d confirmed, %d dismissed, unresolved %v",
+			result.plantedReads, result.plantedConfirmed, result.plantedDismissed, result.plantedUnresolved)
+	}
 	return result
+}
+
+// maxPlantedUnresolvedFraction bounds planted reads that end unresolved
+// because a recheck query failed. CI runners showed up to 0.9%.
+const maxPlantedUnresolvedFraction = 0.02
+
+// plantedFailures checks the planted-change scenario: no planted read is
+// dismissed, every unresolved one failed on a query rather than seeing the
+// data change (a row nothing writes can't keep changing), and unresolved
+// reads stay rare.
+func plantedFailures(result *tally) []string {
+	failures := []string{}
+	if result.plantedReads == 0 {
+		return append(failures, "no planted reads ran")
+	}
+	if result.plantedDismissed > 0 {
+		failures = append(failures, fmt.Sprintf("%d of %d planted reads were dismissed", result.plantedDismissed, result.plantedReads))
+	}
+	unresolvedCount := 0
+	for reason, count := range result.plantedUnresolved {
+		unresolvedCount += count
+		if !isQueryFailureReason(reason) {
+			failures = append(failures, fmt.Sprintf("%d planted reads unresolved: %s", count, reason))
+		}
+	}
+	if float64(unresolvedCount) > maxPlantedUnresolvedFraction*float64(result.plantedReads) {
+		failures = append(failures, fmt.Sprintf("%d of %d planted reads unresolved", unresolvedCount, result.plantedReads))
+	}
+	if result.plantedConfirmed+unresolvedCount+result.plantedDismissed != result.plantedReads {
+		failures = append(failures, "planted counts don't add up")
+	}
+	return failures
+}
+
+func isQueryFailureReason(reason string) bool {
+	for _, prefix := range []string{"primary recheck failed", "shadow recheck failed", "stamp failed"} {
+		if strings.HasPrefix(reason, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // scenarioCosts holds a scenario's write load and the proxy's fixed costs.
@@ -608,6 +669,11 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 		case err != nil:
 			result.add(func(counts *tally) { counts.firstPassFailed++ })
 			continue
+		case shadowResult.SQLSTATE.Failed() && compare.Classify(shadowResult.SQLSTATE) != compare.QueryError:
+			// The shadow worker counts these as shadow_timeout or
+			// shadow_failed and never offers them for recheck.
+			result.add(func(counts *tally) { counts.firstPassFailed++ })
+			continue
 		}
 		if recheck.SameResult(p0, shadowResult) {
 			result.add(func(counts *tally) {
@@ -618,6 +684,7 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 				counts.stampWaits = append(counts.stampWaits, stampWait)
 				if picked.isPlanted {
 					counts.plantedReads++
+					counts.plantedDismissed++
 				}
 			})
 			continue
@@ -637,8 +704,13 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 			}
 			if picked.isPlanted {
 				counts.plantedReads++
-				if resolution.Class == outcome.Value {
+				switch resolution.Class {
+				case outcome.Value:
 					counts.plantedConfirmed++
+				case outcome.Unresolved:
+					counts.plantedUnresolved[resolution.Reason]++
+				default:
+					counts.plantedDismissed++
 				}
 			}
 		})

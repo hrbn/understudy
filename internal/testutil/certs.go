@@ -1,6 +1,4 @@
-//go:build integration
-
-package pgtest
+package testutil
 
 import (
 	"crypto/ecdsa"
@@ -15,20 +13,20 @@ import (
 	"time"
 )
 
-// certificates holds a test CA and a server certificate signed by it, all
+// Certificates holds a test CA and a server certificate signed by it, all
 // PEM-encoded.
-type certificates struct {
+type Certificates struct {
 	CA         []byte
 	ServerCert []byte
 	ServerKey  []byte
 }
 
-// generateCertificates makes a CA and a server certificate valid for the given
-// DNS names and IP addresses.
-func generateCertificates(hostnames []string) (certificates, error) {
+// GenerateCertificates makes a CA and a server certificate valid for the
+// given DNS names and IP addresses.
+func GenerateCertificates(hostnames []string) (Certificates, error) {
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return certificates{}, err
+		return Certificates{}, err
 	}
 	notBefore := time.Now().Add(-time.Hour)
 	caTemplate := &x509.Certificate{
@@ -42,12 +40,12 @@ func generateCertificates(hostnames []string) (certificates, error) {
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
 	if err != nil {
-		return certificates{}, fmt.Errorf("create CA: %w", err)
+		return Certificates{}, fmt.Errorf("create CA: %w", err)
 	}
 
 	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return certificates{}, err
+		return Certificates{}, err
 	}
 	serverTemplate := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
@@ -66,13 +64,13 @@ func generateCertificates(hostnames []string) (certificates, error) {
 	}
 	serverDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, caTemplate, &serverKey.PublicKey, caKey)
 	if err != nil {
-		return certificates{}, fmt.Errorf("create server certificate: %w", err)
+		return Certificates{}, fmt.Errorf("create server certificate: %w", err)
 	}
 	serverKeyDER, err := x509.MarshalPKCS8PrivateKey(serverKey)
 	if err != nil {
-		return certificates{}, err
+		return Certificates{}, err
 	}
-	return certificates{
+	return Certificates{
 		CA:         pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
 		ServerCert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER}),
 		ServerKey:  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: serverKeyDER}),
