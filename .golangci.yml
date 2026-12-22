@@ -1,0 +1,40 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - gosec
+    - revive
+    - bodyclose
+    - contextcheck
+    - noctx
+  settings:
+    revive:
+      rules:
+        - name: exported
+        - name: var-naming
+        - name: receiver-naming
+        - name: context-as-argument
+          arguments:
+            - allowTypesBefore: "*testing.T,testing.TB"
+        - name: error-return
+        - name: error-naming
+        - name: unused-parameter
+  exclusions:
+    rules:
+      # Tests write temporary files with explicit modes to exercise the key-file check.
+      - path: _test\.go
+        linters:
+          - gosec
+      # Test helpers take testing.TB and derive their context from t.Context(),
+      # which contextcheck can't follow.
+      - path: (internal/pgtest|test/integration)/
+        linters:
+          - contextcheck
+
+formatters:
+  enable:
+    - gofmt
