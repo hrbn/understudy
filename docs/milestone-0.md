@@ -4,8 +4,8 @@ Milestone 0 tested the part of Understudy most likely to fail: telling a real di
 
 ## Results
 
-- **Lag alone never produced a confirmed mismatch.** Across four version pairs and both progress sources, 26,292 first-pass differences under lag-only traffic (100 to 5,000 writes per second, `synchronous_commit = off`, and a 10 s replication pause) were all rechecked. None was confirmed and none ended unresolved.
-- **A planted difference was always confirmed.** 5,690 of 5,690 reads of a row changed on the shadow ended confirmed.
+- **Lag alone never produced a confirmed mismatch with the chosen source.** Across four version pairs and both progress sources, 26,292 first-pass differences under lag-only traffic (100 to 5,000 writes per second, `synchronous_commit = off`, and a 10 s replication pause) were all rechecked. None was confirmed and none ended unresolved. Later runs under heavy CPU load found one confirmed lag-only difference with the slot source, which wasn't chosen, and none with the subscription source ([Under CPU load](#under-cpu-load)).
+- **A planted difference was never dismissed.** On an otherwise idle machine, 5,690 of 5,690 reads of a row changed on the shadow ended confirmed. Under heavy CPU load, about 1 in 600 ended unresolved because a confirming read hit its statement timeout, and none ended as not reproduced.
 - **The progress source is `pg_stat_subscription.latest_end_lsn`** on the shadow. It never reported a position the shadow hadn't applied in 178,171 checks. A deliberately wrong control source failed the same check 2,520 times, so the check can catch a source that runs ahead.
 - **The 1% budget is too small for read-heavy, write-heavy workloads.** A recheck costs about one more run of the query. When reads dominate client time, rechecking every first-pass difference costs about the first-pass mismatch rate, which was 13.7% at 1,000 writes per second in this harness. Milestone 3 has to choose what to do about that (see [Consequences for later milestones](#consequences-for-later-milestones)).
 
@@ -106,6 +106,23 @@ Half the reads in the queue scenario counted queue rows by status while the writ
 | Confirmed | 0 | 0 |
 
 Each round's P2 differed from both P0 and S, because the counts move every few milliseconds. These rechecks also cost much more (17 ms per candidate), because the count scans a growing table. No count was confirmed, so the change-and-change-back limit didn't cause a false alarm in these runs. They don't rule it out.
+
+## Under CPU load
+
+The first CI run of the harness, on GitHub's shared runners, failed: on 15 to 19 and on 15 to 15, 310 of 312 planted reads ended confirmed, where the harness required all of them. The harness didn't yet record why. To reproduce it, the harness ran twice more on 15 to 15 with 18 containers each spinning one CPU, on this 18-core machine.
+
+| 15 to 15, 18 CPU burners | Subscription | Slot |
+| --- | --- | --- |
+| Planted reads confirmed, run 1 | 628 of 629 | 281 of 281 |
+| Planted reads confirmed, run 2 | 591 of 592 | 262 of 262 |
+| Lag-only candidates, run 2 | 2,489 | 1,505 |
+| Lag-only candidates confirmed, run 2 | 0 | 1 |
+
+Both planted reads that weren't confirmed ended unresolved with "primary recheck failed with 57014": the confirming read on the primary ran past its statement timeout (4 times P0, at least 10 ms) on a starved CPU. Neither was dismissed as not reproduced. A timeout ending as unresolved is the designed outcome, so the harness now checks the safety property instead of a count: no planted read may end as not reproduced or match, every unresolved one must have failed on a query error or a timeout, and at most 2% may end unresolved.
+
+The loaded runs also showed a bug in the harness's adapters. A `COMMIT` cancelled by its statement timeout left the connection in an aborted transaction, so every later read on it failed with 25P02. The adapter now rolls back after a failed `COMMIT`. Separately, the recheck round now ends as unresolved, before any primary read, when P0 or S failed with an infrastructure error (a timeout or a lost connection), because such a failure says nothing about the data.
+
+The one confirmed lag-only difference came from the slot source at 5,000 writes per second. Its never-ahead check found no violation in that run, and the cause isn't known. Two explanations fit: the slot's `confirmed_flush_lsn` ran ahead only between the check's 10 ms polls, or a starved apply worker made the change-and-change-back case happen on a point lookup. The subscription source, which milestone 0 chose, confirmed none of 2,489 lag-only candidates in the same run. The evidence for the choice is unchanged, and this result is one more reason not to switch to the slot source.
 
 ## Limits of this evidence
 

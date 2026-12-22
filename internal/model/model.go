@@ -2,7 +2,11 @@
 // only the outcome package, so every other package can depend on it.
 package model
 
-import "time"
+import (
+	"time"
+
+	"github.com/hrbn/understudy/internal/outcome"
+)
 
 // SQLSTATE is a Postgres error code. The empty value means the statement
 // succeeded.
@@ -85,4 +89,93 @@ type Candidate struct {
 	P0    Result
 	S     Result
 	Stamp LSN
+}
+
+// RecordKind says what a StatementRecord describes.
+type RecordKind uint8
+
+const (
+	// RecordStatement is one completed statement.
+	RecordStatement RecordKind = iota + 1
+	// RecordQueryEnd closes a simple Query message. StatementCount holds the
+	// number of statements in it that produced a result.
+	RecordQueryEnd
+	// RecordSessionEnd is the last record of a session.
+	RecordSessionEnd
+)
+
+// StatementRecord is what the session reports about one statement. The
+// session parses no SQL: the classifier derives shape, eligibility, settings
+// and isolation from these fields (design items 26 and 36a).
+type StatementRecord struct {
+	Kind      RecordKind
+	SessionID uint64
+	// Sequence numbers every record of a session, from 1, so a dropped record
+	// shows up as a skipped number.
+	Sequence uint64
+	// UnitID identifies the transaction unit; UnitPosition counts statements
+	// in it from 1.
+	UnitID       uint64
+	UnitPosition int
+	// QueryIndex is the statement's index in its simple Query message, from
+	// 0, or -1 for the extended protocol.
+	QueryIndex int
+
+	SQL           string
+	Params        [][]byte
+	ParamFormats  []int16
+	ParamOIDs     []uint32
+	ResultFormats []int16
+	Columns       []Column
+	// Startup is the session's startup message, shared by all its records.
+	Startup *StartupInfo
+	// Reported holds the ParameterStatus values seen so far. The slice is
+	// shared between records and never changed.
+	Reported []Setting
+	// IsFunctionCall marks a FunctionCall message, which has no SQL text.
+	IsFunctionCall bool
+
+	// StatusBefore is the ReadyForQuery status before the statement: 'I',
+	// 'T' or 'E'.
+	StatusBefore byte
+	// RowLimit is the Execute row limit, 0 for none. IsPortalSuspended is
+	// set when this or an earlier Execute on the portal ended in
+	// PortalSuspended.
+	RowLimit          int32
+	IsPortalSuspended bool
+	CommandTag        string
+
+	Digest          Digest
+	SQLSTATE        SQLSTATE
+	PrimaryDuration time.Duration
+	// Reason is set when the session decided the outcome itself
+	// (large_message or too_large); the record is then a stub.
+	Reason outcome.Reason
+	// StatementCount is set on RecordQueryEnd.
+	StatementCount int
+	// Size is the bytes of SQL and parameters the record holds.
+	Size int
+}
+
+// StartupInfo is what the frontend learned from the client's startup
+// message.
+type StartupInfo struct {
+	// Parameters are the startup parameters, without _pq_ options.
+	Parameters []Setting
+	// Options are the name=value pairs parsed from the options parameter.
+	Options []Setting
+	// ProtocolMinor is the minor version the client asked for.
+	ProtocolMinor uint16
+	// IsDirectTLS is set when the client used direct TLS negotiation.
+	IsDirectTLS bool
+}
+
+// Parameter returns a startup parameter's value.
+func (s StartupInfo) Parameter(name string) (string, bool) {
+	for _, parameter := range s.Parameters {
+		if parameter.Name == name {
+			return parameter.Value, true
+		}
+	}
+	return "", false
 }

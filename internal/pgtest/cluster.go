@@ -1,4 +1,4 @@
-//go:build integration
+//go:build integration || conformance
 
 // Package pgtest starts a primary and a shadow joined by logical replication,
 // for integration tests. Both run in Docker on one network with the aliases
@@ -26,6 +26,8 @@ import (
 	tcexec "github.com/testcontainers/testcontainers-go/exec"
 	"github.com/testcontainers/testcontainers-go/network"
 	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/hrbn/understudy/internal/testutil"
 )
 
 const (
@@ -65,6 +67,9 @@ type Options struct {
 	PrimaryHostnames []string
 	// PrimarySettings are extra postgres -c settings for the primary.
 	PrimarySettings []string
+	// IsPrimaryOnly starts no shadow and no replication, for tests of the
+	// relay alone (milestone 1 conformance).
+	IsPrimaryOnly bool
 }
 
 // Cluster is a running primary and shadow. Its methods fail the test on error.
@@ -152,7 +157,7 @@ func Start(t testing.TB, options Options) *Cluster {
 		},
 	}
 
-	certs, err := generateCertificates(append([]string{"localhost", "127.0.0.1", "primary"}, options.PrimaryHostnames...))
+	certs, err := testutil.GenerateCertificates(append([]string{"localhost", "127.0.0.1", "primary"}, options.PrimaryHostnames...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +199,12 @@ func Start(t testing.TB, options Options) *Cluster {
 			testcontainers.ContainerFile{Reader: bytes.NewReader(certs.CA), ContainerFilePath: certDirectory + "/ca.crt", FileMode: 0o644},
 			testcontainers.ContainerFile{Reader: strings.NewReader(tlsInitScript), ContainerFilePath: "/docker-entrypoint-initdb.d/00-tls.sh", FileMode: 0o755},
 		))
+	if options.IsPrimaryOnly {
+		if options.PrimarySchema != "" {
+			cluster.RunPSQLFile(t, ctx, cluster.Primary, options.PrimarySchema)
+		}
+		return cluster
+	}
 	cluster.Shadow = cluster.runServer(t, ctx, "shadow", cluster.ShadowVersion, clusterNetwork,
 		[]string{"postgres", "-c", "max_logical_replication_workers=8"},
 		testcontainers.WithFiles(
@@ -339,6 +350,16 @@ func (c *Cluster) PrimaryDSN(t testing.TB, role string) string {
 	user, password := c.credentials(role)
 	return fmt.Sprintf("host=%s port=%d dbname=%s user=%s password=%s sslmode=verify-full sslrootcert=%s",
 		host, port, Database, user, password, c.CAFile)
+}
+
+// PrimaryDSNVia returns a connection string for the role that reaches the
+// primary through host and port, such as a proxy, with the same database,
+// password and certificate verification as PrimaryDSN. extra is appended,
+// for example "channel_binding=require".
+func (c *Cluster) PrimaryDSNVia(role, host string, port int, extra string) string {
+	user, password := c.credentials(role)
+	return strings.TrimSpace(fmt.Sprintf("host=%s port=%d dbname=%s user=%s password=%s sslmode=verify-full sslrootcert=%s %s",
+		host, port, Database, user, password, c.CAFile, extra))
 }
 
 // ShadowDSN returns a connection string to the shadow for the role. The port
