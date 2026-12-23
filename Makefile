@@ -37,7 +37,7 @@ it:
 conformance:
 	$(GO) test -tags conformance -timeout 60m -count 1 -v ./test/conformance/
 
-# Latency added by the proxy (design item 86): writes docs/benchmarks.md.
+# Latency added by the proxy (design item 86): writes docs/benchmark-results.md.
 # About 45 minutes with the defaults; see bench/run.sh for the settings.
 bench:
 	bench/run.sh

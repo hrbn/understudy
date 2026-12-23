@@ -1,0 +1,1 @@
+-- expect: empty_query

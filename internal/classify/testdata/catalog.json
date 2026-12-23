@@ -1,0 +1,475 @@
+{
+ "server_version_num": 180001,
+ "database": "app",
+ "publication": {
+  "name": "understudy",
+  "via_root": false
+ },
+ "server_isolation": "read committed",
+ "server_settings": {
+  "search_path": "\"$user\", public",
+  "TimeZone": "UTC",
+  "DateStyle": "ISO, MDY"
+ },
+ "role_settings": [
+  {
+   "role": "reporting",
+   "database": "",
+   "name": "default_transaction_isolation",
+   "value": "repeatable read"
+  }
+ ],
+ "relations": [
+  {
+   "name": "public.accounts",
+   "published": "full",
+   "unique_keys": [
+    [
+     "id"
+    ]
+   ]
+  },
+  {
+   "name": "public.ledger_entries",
+   "published": "full",
+   "unique_keys": [
+    [
+     "id"
+    ],
+    [
+     "account_id",
+     "entry_number"
+    ]
+   ]
+  },
+  {
+   "name": "public.audit_log",
+   "published": ""
+  },
+  {
+   "name": "public.filtered_events",
+   "published": "partial"
+  },
+  {
+   "name": "public.secrets",
+   "published": "full",
+   "row_security": true
+  },
+  {
+   "name": "public.scratch",
+   "published": "full",
+   "persistence": "u"
+  },
+  {
+   "name": "public.measurements",
+   "published": "full"
+  },
+  {
+   "name": "public.orders",
+   "published": "full",
+   "children": [
+    "public.orders_2025",
+    "public.orders_2026"
+   ]
+  },
+  {
+   "name": "public.orders_2025",
+   "published": "full"
+  },
+  {
+   "name": "public.orders_2026",
+   "published": ""
+  },
+  {
+   "name": "public.events",
+   "published": "",
+   "kind": "p",
+   "children": [
+    "public.events_a",
+    "public.events_b"
+   ]
+  },
+  {
+   "name": "public.events_a",
+   "published": "full"
+  },
+  {
+   "name": "public.events_b",
+   "published": "full"
+  },
+  {
+   "name": "public.account_totals",
+   "kind": "v",
+   "view_sql": "SELECT a.id, count(e.id) AS entries FROM public.accounts a JOIN public.ledger_entries e ON e.account_id = a.id GROUP BY a.id"
+  },
+  {
+   "name": "public.audit_view",
+   "kind": "v",
+   "view_sql": "SELECT id, note FROM public.audit_log"
+  },
+  {
+   "name": "public.internal_view",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.accounts"
+  },
+  {
+   "name": "public.daily_summary",
+   "kind": "m"
+  },
+  {
+   "name": "public.account_seq",
+   "kind": "S"
+  },
+  {
+   "name": "pg_catalog.pg_class"
+  },
+  {
+   "name": "public.chain_1",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.accounts"
+  },
+  {
+   "name": "public.chain_2",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.chain_1"
+  },
+  {
+   "name": "public.chain_3",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.chain_2"
+  },
+  {
+   "name": "public.chain_4",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.chain_3"
+  },
+  {
+   "name": "public.chain_5",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.chain_4"
+  },
+  {
+   "name": "public.chain_6",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.chain_5"
+  },
+  {
+   "name": "public.chain_7",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.chain_6"
+  },
+  {
+   "name": "public.chain_8",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.chain_7"
+  },
+  {
+   "name": "public.chain_9",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.chain_8"
+  },
+  {
+   "name": "public.cycle_a",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.cycle_b"
+  },
+  {
+   "name": "public.cycle_b",
+   "kind": "v",
+   "view_sql": "SELECT id FROM public.cycle_a"
+  }
+ ],
+ "functions": [
+  {
+   "name": "pg_catalog.count",
+   "volatility": "i",
+   "kind": "a",
+   "returns": "int8"
+  },
+  {
+   "name": "pg_catalog.sum",
+   "volatility": "i",
+   "kind": "a",
+   "returns": "numeric"
+  },
+  {
+   "name": "pg_catalog.sum",
+   "volatility": "i",
+   "kind": "a",
+   "returns": "float8"
+  },
+  {
+   "name": "pg_catalog.sum",
+   "volatility": "i",
+   "kind": "a",
+   "returns": "int8"
+  },
+  {
+   "name": "pg_catalog.avg",
+   "volatility": "i",
+   "kind": "a",
+   "returns": "numeric"
+  },
+  {
+   "name": "pg_catalog.avg",
+   "volatility": "i",
+   "kind": "a",
+   "returns": "float8"
+  },
+  {
+   "name": "pg_catalog.min",
+   "volatility": "i",
+   "kind": "a",
+   "returns": "anyelement"
+  },
+  {
+   "name": "pg_catalog.max",
+   "volatility": "i",
+   "kind": "a",
+   "returns": "anyelement"
+  },
+  {
+   "name": "pg_catalog.string_agg",
+   "volatility": "i",
+   "kind": "a",
+   "returns": "text"
+  },
+  {
+   "name": "pg_catalog.array_agg",
+   "volatility": "i",
+   "kind": "a",
+   "returns": "anyelement"
+  },
+  {
+   "name": "pg_catalog.row_number",
+   "volatility": "i",
+   "kind": "w",
+   "returns": "int8"
+  },
+  {
+   "name": "pg_catalog.rank",
+   "volatility": "i",
+   "kind": "w",
+   "returns": "int8"
+  },
+  {
+   "name": "pg_catalog.dense_rank",
+   "volatility": "i",
+   "kind": "w",
+   "returns": "int8"
+  },
+  {
+   "name": "pg_catalog.lower",
+   "volatility": "i",
+   "returns": "text"
+  },
+  {
+   "name": "pg_catalog.upper",
+   "volatility": "i",
+   "returns": "text"
+  },
+  {
+   "name": "pg_catalog.length",
+   "volatility": "i",
+   "returns": "int4"
+  },
+  {
+   "name": "pg_catalog.abs",
+   "volatility": "i",
+   "returns": "numeric"
+  },
+  {
+   "name": "pg_catalog.date_trunc",
+   "volatility": "s",
+   "returns": "timestamptz"
+  },
+  {
+   "name": "pg_catalog.to_char",
+   "volatility": "s",
+   "returns": "text"
+  },
+  {
+   "name": "pg_catalog.now",
+   "volatility": "s",
+   "returns": "timestamptz"
+  },
+  {
+   "name": "pg_catalog.random",
+   "volatility": "v",
+   "returns": "float8"
+  },
+  {
+   "name": "pg_catalog.nextval",
+   "volatility": "v",
+   "returns": "int8"
+  },
+  {
+   "name": "pg_catalog.set_config",
+   "volatility": "v",
+   "returns": "text"
+  },
+  {
+   "name": "pg_catalog.pg_advisory_lock",
+   "volatility": "v",
+   "returns": "void"
+  },
+  {
+   "name": "pg_catalog.pg_sleep",
+   "volatility": "v",
+   "returns": "void"
+  },
+  {
+   "name": "pg_catalog.current_setting",
+   "volatility": "s",
+   "returns": "text"
+  },
+  {
+   "name": "pg_catalog.age",
+   "volatility": "s",
+   "returns": "interval"
+  },
+  {
+   "name": "pg_catalog.system_user",
+   "volatility": "s",
+   "returns": "text"
+  },
+  {
+   "name": "pg_catalog.int4eq",
+   "volatility": "i",
+   "returns": "bool"
+  },
+  {
+   "name": "pg_catalog.int4lt",
+   "volatility": "i",
+   "returns": "bool"
+  },
+  {
+   "name": "pg_catalog.int4gt",
+   "volatility": "i",
+   "returns": "bool"
+  },
+  {
+   "name": "pg_catalog.numeric_gt",
+   "volatility": "i",
+   "returns": "bool"
+  },
+  {
+   "name": "pg_catalog.float8gt",
+   "volatility": "i",
+   "returns": "bool"
+  },
+  {
+   "name": "pg_catalog.texteq",
+   "volatility": "i",
+   "returns": "bool"
+  },
+  {
+   "name": "pg_catalog.textlike",
+   "volatility": "i",
+   "returns": "bool"
+  },
+  {
+   "name": "pg_catalog.int4pl",
+   "volatility": "i",
+   "returns": "int4"
+  },
+  {
+   "name": "public.account_entry_count",
+   "volatility": "s",
+   "language": "sql",
+   "returns": "int8",
+   "body": "SELECT count(*) FROM public.ledger_entries WHERE account_id = $1",
+   "atomic": true
+  },
+  {
+   "name": "public.audit_count",
+   "volatility": "s",
+   "language": "sql",
+   "returns": "int8",
+   "body": "SELECT count(*) FROM public.audit_log",
+   "atomic": true
+  },
+  {
+   "name": "public.risk_score",
+   "volatility": "s",
+   "language": "plpgsql",
+   "returns": "numeric",
+   "body": "BEGIN RETURN 1; END"
+  },
+  {
+   "name": "public.trusted_score",
+   "volatility": "s",
+   "language": "plpgsql",
+   "returns": "numeric",
+   "body": "BEGIN RETURN 2; END"
+  },
+  {
+   "name": "public.touch",
+   "volatility": "v",
+   "language": "sql",
+   "returns": "void",
+   "body": "UPDATE public.accounts SET id = id"
+  },
+  {
+   "name": "public.archive_entries",
+   "volatility": "s",
+   "language": "sql",
+   "returns": "void",
+   "body": "DELETE FROM public.ledger_entries",
+   "atomic": true
+  },
+  {
+   "name": "pg_catalog.timestamptz_mi_interval",
+   "volatility": "i",
+   "returns": "timestamptz"
+  }
+ ],
+ "operators": [
+  {
+   "name": "pg_catalog.=",
+   "function": "pg_catalog.int4eq"
+  },
+  {
+   "name": "pg_catalog.<",
+   "function": "pg_catalog.int4lt"
+  },
+  {
+   "name": "pg_catalog.>",
+   "function": "pg_catalog.int4gt"
+  },
+  {
+   "name": "pg_catalog.>",
+   "function": "pg_catalog.numeric_gt"
+  },
+  {
+   "name": "pg_catalog.>",
+   "function": "pg_catalog.float8gt"
+  },
+  {
+   "name": "pg_catalog.=",
+   "function": "pg_catalog.texteq"
+  },
+  {
+   "name": "pg_catalog.~~",
+   "function": "pg_catalog.textlike"
+  },
+  {
+   "name": "pg_catalog.+",
+   "function": "pg_catalog.int4pl"
+  },
+  {
+   "name": "pg_catalog.-",
+   "function": "pg_catalog.timestamptz_mi_interval"
+  }
+ ],
+ "types": [
+  {
+   "name": "public.money_amount",
+   "composite": true
+  },
+  {
+   "name": "public._money_amount",
+   "element_of": "public.money_amount"
+  }
+ ]
+}

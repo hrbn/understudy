@@ -1,0 +1,3 @@
+-- expect: too_large
+-- record: stub=too_large
+-- record: tag=SELECT 1

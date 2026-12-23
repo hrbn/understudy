@@ -148,6 +148,9 @@ type StatementRecord struct {
 	Digest          Digest
 	SQLSTATE        SQLSTATE
 	PrimaryDuration time.Duration
+	// Completed is when the primary's response to the statement ended. The
+	// gate stamps the job with the first WAL sample that started after it.
+	Completed time.Time
 	// Reason is set when the session decided the outcome itself
 	// (large_message or too_large); the record is then a stub.
 	Reason outcome.Reason

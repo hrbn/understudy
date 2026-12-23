@@ -31,8 +31,8 @@ import (
 
 // The milestone 0 harness. It runs the first pass and the recheck against a
 // real primary and shadow, under writes at set rates, for each progress
-// source candidate, and records what the write-up (docs/milestone-0.md)
-// needs. Settings:
+// source candidate, and logs what each scenario confirmed, dismissed and
+// left unresolved. Settings:
 //
 //	UNDERSTUDY_M0_SECONDS   length of each scenario (default 20)
 //	UNDERSTUDY_M0_DATA_DIR  if set, CSV results are written there

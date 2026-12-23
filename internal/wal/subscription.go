@@ -21,7 +21,8 @@ type ValueQuerier interface {
 // in its last keepalive. The apply worker handles messages in order, so by
 // the time it handles a keepalive it has applied every transaction before
 // that position. The milestone 0 harness checks that the value is never
-// ahead of what the shadow can read (docs/milestone-0.md).
+// ahead of what the shadow can read (checkNeverAhead in
+// test/integration/recheck_test.go).
 type SubscriptionSource struct {
 	querier      ValueQuerier
 	subscription string

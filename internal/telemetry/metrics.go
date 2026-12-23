@@ -20,6 +20,7 @@ type Metrics struct {
 	ForwardDelay       *prometheus.HistogramVec
 	Sessions           prometheus.Gauge
 	Statements         *prometheus.CounterVec
+	StatementsSeen     prometheus.Counter
 	GateJobs           prometheus.Gauge
 	GateBytes          prometheus.Gauge
 	ShadowLagBytes     prometheus.Gauge
@@ -34,8 +35,12 @@ type Metrics struct {
 	SubscriptionWorker prometheus.Gauge
 }
 
-// NewMetrics registers every metric, plus the Go runtime collector, on a new
-// registry.
+// delayBuckets doubles from about 8 µs to 128 ms. It has a bound at exactly
+// 1 ms, the line the G2 check in test/integration draws.
+var delayBuckets = prometheus.ExponentialBuckets(1e-3/128, 2, 15)
+
+// NewMetrics registers every metric, plus the scheduler latency and the Go
+// runtime and process collectors, on a new registry.
 func NewMetrics() *Metrics {
 	registry := prometheus.NewRegistry()
 	metrics := &Metrics{
@@ -43,7 +48,7 @@ func NewMetrics() *Metrics {
 		ForwardDelay: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Name: "forward_delay_seconds",
 			Help:    "Time a message spends in the proxy, by direction.",
-			Buckets: prometheus.ExponentialBucketsRange(10e-6, 0.1, 14),
+			Buckets: delayBuckets,
 		}, []string{"direction"}),
 		Sessions: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Name: "sessions", Help: "Open client sessions.",
@@ -52,6 +57,10 @@ func NewMetrics() *Metrics {
 			Namespace: namespace, Name: "statements_total",
 			Help: "Statements by outcome and reason.",
 		}, []string{"outcome", "reason"}),
+		StatementsSeen: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Name: "statements_seen_total",
+			Help: "Statements the proxy saw, counted as each completes. Once outcomes catch up, statements_total sums to this.",
+		}),
 		GateJobs: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Name: "gate_jobs", Help: "Shadow jobs waiting in the gate and the ready queue.",
 		}),
@@ -96,10 +105,11 @@ func NewMetrics() *Metrics {
 		}),
 	}
 	for _, collector := range []prometheus.Collector{
-		metrics.ForwardDelay, metrics.Sessions, metrics.Statements, metrics.GateJobs, metrics.GateBytes,
+		metrics.ForwardDelay, metrics.Sessions, metrics.Statements, metrics.StatementsSeen, metrics.GateJobs, metrics.GateBytes,
 		metrics.ShadowLagBytes, metrics.ShadowLagSeconds, metrics.StatementDuration, metrics.Comparisons,
 		metrics.Rechecks, metrics.BudgetSeconds, metrics.BreakerState, metrics.BreakerTransitions,
 		metrics.SubscriptionErrors, metrics.SubscriptionWorker,
+		newSchedulerLatency(delayBuckets),
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	} {

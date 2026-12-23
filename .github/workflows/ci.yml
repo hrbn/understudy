@@ -12,11 +12,11 @@ jobs:
   unit:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: golangci/golangci-lint-action@v8
+      - uses: golangci/golangci-lint-action@v10
         with:
           # Built from source with the Go version in go.mod: the release
           # binaries are built with an older Go and refuse a newer module.
@@ -27,6 +27,8 @@ jobs:
         run: |
           go test -race -coverprofile=cover.out ./...
           go tool cover -func=cover.out
+      - name: Config reference is current
+        run: go run ./cmd/genconfigref -check
       - name: Fuzz
         run: make fuzz
 
@@ -42,8 +44,8 @@ jobs:
           - { primary: "18", shadow: "18" }
     name: integration (${{ matrix.versions.primary }} to ${{ matrix.versions.shadow }})
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Integration tests
@@ -55,8 +57,8 @@ jobs:
   conformance:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Conformance (pgx, psql, pgbench through the proxy)
