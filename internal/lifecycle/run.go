@@ -73,6 +73,9 @@ type Options struct {
 	// one stops the run, which drains and returns ExitInternalError.
 	InternalErrors <-chan error
 
+	// DrainStarted runs at drain step 1, before the listener closes.
+	DrainStarted func()
+
 	Listener   Listener
 	Registry   *Registry
 	Readiness  Readiness

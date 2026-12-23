@@ -100,7 +100,7 @@ func TestSubscriptionSourceOnIdlePrimary(t *testing.T) {
 	// when the walsender sends a keepalive at or past it. It usually pings
 	// right after sending the commit; when the subscriber's reply arrives
 	// first it doesn't, and the source waits for the next WAL record, such as
-	// the background writer's standby snapshot (docs/milestone-0.md).
+	// the background writer's standby snapshot.
 	// UNDERSTUDY_IDLE_ATTEMPTS sets the number of attempts (default 3).
 	attempts := 3
 	if text := os.Getenv("UNDERSTUDY_IDLE_ATTEMPTS"); text != "" {

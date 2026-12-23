@@ -267,13 +267,19 @@ func (p *Proxy) WaitExit(t testing.TB, timeout time.Duration) int {
 	}
 }
 
-// shadowDSN is the shadow DSN for the role, or a primary DSN when the
-// cluster has no shadow. Milestone 1 doesn't connect to the shadow, but the
-// config requires the keys.
+// shadowDSN is the DSN the proxy under test uses to reach the shadow as
+// the role: through Toxiproxy when the cluster has one, and a primary DSN
+// when the cluster has no shadow (the shadow checks then fail and hold the
+// breaker open).
 func shadowDSN(t testing.TB, cluster *Cluster, role string) string {
 	t.Helper()
-	if cluster.Shadow == nil {
+	switch {
+	case cluster.Shadow == nil:
 		return cluster.PrimaryDSN(t, role)
+	case cluster.shadowRoute != nil:
+		user, password := cluster.credentials(role)
+		return fmt.Sprintf("host=%s port=%s dbname=%s user=%s password=%s sslmode=disable",
+			cluster.shadowRoute.host, cluster.shadowRoute.port, Database, user, password)
 	}
 	return cluster.ShadowDSN(t, role)
 }
@@ -302,7 +308,7 @@ func (c *Cluster) RunOnHostNetwork(t testing.TB, timeout time.Duration, files []
 		testcontainers.WithFiles(containerFiles...),
 		testcontainers.WithHostConfigModifier(func(hostConfig *container.HostConfig) { hostConfig.NetworkMode = "host" }),
 		testcontainers.WithCmd(command...),
-		testcontainers.WithWaitStrategy(wait.ForExit().WithExitTimeout(timeout)),
+		testcontainers.WithWaitStrategyAndDeadline(timeout, wait.ForExit().WithExitTimeout(timeout)),
 	)
 	testcontainers.CleanupContainer(t, runner)
 	if err != nil {

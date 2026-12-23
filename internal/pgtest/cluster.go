@@ -70,6 +70,10 @@ type Options struct {
 	// IsPrimaryOnly starts no shadow and no replication, for tests of the
 	// relay alone (milestone 1 conformance).
 	IsPrimaryOnly bool
+	// HasShadowToxiproxy puts a Toxiproxy container in front of the shadow.
+	// The proxy under test then reaches the shadow through it, which
+	// SlowShadow needs.
+	HasShadowToxiproxy bool
 }
 
 // Cluster is a running primary and shadow. Its methods fail the test on error.
@@ -89,6 +93,7 @@ type Cluster struct {
 	superuserPassword string
 	passwordByRole    map[string]string
 	docker            *testcontainers.DockerClient
+	shadowRoute       *shadowRoute
 }
 
 // RepoRoot is the repository's root directory.
@@ -203,6 +208,10 @@ func Start(t testing.TB, options Options) *Cluster {
 		if options.PrimarySchema != "" {
 			cluster.RunPSQLFile(t, ctx, cluster.Primary, options.PrimarySchema)
 		}
+		// An empty publication and the primary roles, so the proxy's
+		// preflight passes. With no shadow, the shadow checks fail and hold
+		// the breaker open, so nothing is shadowed.
+		cluster.setUpPrimary(t, ctx, "CREATE PUBLICATION "+Publication)
 		return cluster
 	}
 	cluster.Shadow = cluster.runServer(t, ctx, "shadow", cluster.ShadowVersion, clusterNetwork,
@@ -210,6 +219,10 @@ func Start(t testing.TB, options Options) *Cluster {
 		testcontainers.WithFiles(
 			testcontainers.ContainerFile{Reader: bytes.NewReader(certs.CA), ContainerFilePath: certDirectory + "/ca.crt", FileMode: 0o644},
 		))
+
+	if options.HasShadowToxiproxy {
+		cluster.startShadowRoute(t, ctx, clusterNetwork)
+	}
 
 	primarySchema := options.PrimarySchema
 	shadowSchema := options.ShadowSchema
@@ -288,15 +301,22 @@ func (c *Cluster) runPSQLFile(t testing.TB, ctx context.Context, container *test
 	}
 }
 
-func (c *Cluster) startReplication(t testing.TB, ctx context.Context) {
+// setUpPrimary creates pg_stat_statements, the publication and the
+// primary's roles.
+func (c *Cluster) setUpPrimary(t testing.TB, ctx context.Context, createPublication string) {
 	t.Helper()
 	c.ExecPrimary(t, "CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
-	c.ExecPrimary(t, fmt.Sprintf("CREATE PUBLICATION %s FOR ALL TABLES", Publication))
+	c.ExecPrimary(t, createPublication)
 	c.runPSQLFile(t, ctx, c.Primary, "deploy/sql/roles-primary.sql", []string{
 		"UNDERSTUDY_RECHECK_PASSWORD=" + c.passwordByRole[RoleRecheck],
 		"UNDERSTUDY_CATALOG_PASSWORD=" + c.passwordByRole[RoleCatalog],
 		"UNDERSTUDY_REPL_PASSWORD=" + c.passwordByRole[RoleRepl],
 	}, "-v", "pub="+Publication)
+}
+
+func (c *Cluster) startReplication(t testing.TB, ctx context.Context) {
+	t.Helper()
+	c.setUpPrimary(t, ctx, fmt.Sprintf("CREATE PUBLICATION %s FOR ALL TABLES", Publication))
 
 	connection := fmt.Sprintf("host=primary port=5432 dbname=%s user=%s password=%s sslmode=verify-full sslrootcert=%s/ca.crt",
 		Database, RoleRepl, c.passwordByRole[RoleRepl], certDirectory)
