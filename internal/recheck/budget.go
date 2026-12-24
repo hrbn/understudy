@@ -137,6 +137,22 @@ func (b *TimeBudget) Reserve(p0Duration time.Duration) (timeout time.Duration, i
 	return timeout, true
 }
 
+// ReserveOverdraft takes a confirming reread's statement_timeout from the
+// balance even when the balance can't cover it, which can leave it in
+// debt. The timeout is the one Reserve gives, without the cap at the
+// balance. Only a candidate already admitted rereads, and only when P2
+// equalled P0, so debt comes from candidates that are likely real
+// mismatches. Nothing new is admitted until earnings repay it.
+func (b *TimeBudget) ReserveOverdraft(p0Duration time.Duration) time.Duration {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	b.foldLocked()
+	timeout := min(time.Duration(b.config.TimeoutFactor)*p0Duration, b.config.MaxTimeout)
+	timeout = max(timeout, b.config.MinTimeout)
+	b.balance -= float64(timeout)
+	return timeout
+}
+
 // Settle ends a reservation: it returns reserved to the balance and charges
 // what the read took.
 func (b *TimeBudget) Settle(reserved, actual time.Duration) {

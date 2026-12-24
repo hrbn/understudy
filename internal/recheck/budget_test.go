@@ -104,6 +104,31 @@ func TestBudgetRefusesWhileInDebt(t *testing.T) {
 	}
 }
 
+// A confirming reread of an admitted candidate reserves even with nothing
+// left, so the new candidates that spent the balance can't refuse it. The
+// debt then holds new candidates back until earnings repay it.
+func TestBudgetOverdraftReservesWithoutABalance(t *testing.T) {
+	budget, _ := newTestBudget()
+	timeout := budget.ReserveOverdraft(time.Millisecond)
+	if timeout != 10*time.Millisecond {
+		t.Fatalf("timeout %v, want the 10ms minimum", timeout)
+	}
+	if got := budget.Available(); got != -10*time.Millisecond {
+		t.Fatalf("balance %v during the reread, want -10ms", got)
+	}
+	budget.Settle(timeout, 2*time.Millisecond)
+	if got := budget.Available(); got != -2*time.Millisecond {
+		t.Fatalf("balance %v after the reread, want -2ms", got)
+	}
+	if budget.Admits(0) {
+		t.Error("admitted a new candidate while the reread's debt is unpaid")
+	}
+	budget.ObservePrimary(1200 * time.Millisecond) // earns 12 ms
+	if !budget.Admits(time.Millisecond) {
+		t.Errorf("refused a new candidate with balance %v", budget.Available())
+	}
+}
+
 // Admits applies the minimum timeout, so a fast query waits until the
 // balance covers it instead of being taken out of line and refused.
 func TestBudgetAdmitsNeedsTheMinimumTimeout(t *testing.T) {

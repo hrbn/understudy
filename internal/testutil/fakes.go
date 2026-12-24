@@ -90,7 +90,9 @@ type RecordingBudget struct {
 	TimeoutFactor int
 	MinTimeout    time.Duration
 	Charged       []time.Duration
-	acquired      int
+	// Overdrafts counts the rereads reserved with ReserveOverdraft.
+	Overdrafts int
+	acquired   int
 }
 
 // Reserve admits a read while Rounds is above zero, or always when it's -1,
@@ -108,6 +110,19 @@ func (b *RecordingBudget) Reserve(p0Duration time.Duration) (time.Duration, bool
 		factor = 4
 	}
 	return max(time.Duration(factor)*p0Duration, b.MinTimeout), true
+}
+
+// ReserveOverdraft always admits, with the timeout Reserve would give, and
+// counts the overdraft. It doesn't use up Rounds.
+func (b *RecordingBudget) ReserveOverdraft(p0Duration time.Duration) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.Overdrafts++
+	factor := b.TimeoutFactor
+	if factor == 0 {
+		factor = 4
+	}
+	return max(time.Duration(factor)*p0Duration, b.MinTimeout)
 }
 
 // Settle records the primary time a read used.

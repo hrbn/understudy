@@ -34,9 +34,13 @@ type Stamper interface {
 }
 
 // Budget limits the primary time spent on rechecks. Each primary read
-// reserves its timeout before it starts and settles when it ends.
+// reserves its timeout before it starts and settles when it ends. A
+// confirming reread reserves with ReserveOverdraft, which never refuses: the
+// candidate was admitted already, and new candidates wait while the
+// balance is in debt.
 type Budget interface {
 	Reserve(p0Duration time.Duration) (timeout time.Duration, isAdmitted bool)
+	ReserveOverdraft(p0Duration time.Duration) (timeout time.Duration)
 	Settle(reserved, actual time.Duration)
 }
 
@@ -176,7 +180,10 @@ func (r *Round) reread(ctx context.Context, resolution *Resolution, query model.
 		if !r.wait(ctx, step.delay) {
 			return model.Result{}, r.end(*resolution, outcome.Unresolved, "stopped before the "+step.purpose), true
 		}
-		reread, ended, hasEnded = r.readPrimary(ctx, resolution, query, primaryResult.Duration, nil, step.purpose)
+		// Reserved only now, after the wait, so a round stopped while
+		// waiting holds nothing.
+		owed := r.Budget.ReserveOverdraft(primaryResult.Duration)
+		reread, ended, hasEnded = r.readPrimary(ctx, resolution, query, primaryResult.Duration, &owed, step.purpose)
 		if hasEnded {
 			return model.Result{}, ended, true
 		}
