@@ -715,7 +715,7 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 			})
 			continue
 		}
-		resolution := round.Run(ctx, model.Candidate{Query: picked.query, P0: p0, S: shadowResult, Stamp: stamp})
+		resolution := round.Run(ctx, model.Candidate{Query: picked.query, P0: p0, S: shadowResult, Stamp: stamp}, 0)
 		result.add(func(counts *tally) {
 			counts.reads++
 			counts.candidates++

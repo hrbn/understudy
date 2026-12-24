@@ -1,6 +1,7 @@
 package session
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -63,6 +64,53 @@ func TestUnitsFromReadyForQuery(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("statement %d: got %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+// An extended-protocol statement is marked last in its unit when the
+// ReadyForQuery after it is I. Two Executes before one Sync are one
+// implicit unit, so only the second is last.
+func TestExtendedStatementsMarkTheLastInTheirUnit(t *testing.T) {
+	fixture := newObserverFixture(t).ready()
+	fixture.client(
+		&pgproto3.Parse{Query: "SELECT 1"}, &pgproto3.Bind{}, &pgproto3.Execute{},
+		&pgproto3.Parse{Query: "UPDATE t SET a = 1"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{},
+	)
+	fixture.server(
+		&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, complete("SELECT 0"),
+		&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, complete("UPDATE 1"), readyFor('I'),
+	)
+	fixture.client(&pgproto3.Parse{Query: "BEGIN"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	fixture.server(&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, complete("BEGIN"), readyFor('T'))
+	fixture.client(&pgproto3.Parse{Query: "COMMIT"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	fixture.server(&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, complete("COMMIT"), readyFor('I'))
+	// A simple Query's statements are closed by its end record instead.
+	fixture.client(&pgproto3.Query{String: "SELECT 2"})
+	fixture.server(complete("SELECT 0"), readyFor('I'))
+	fixture.expectObserving()
+
+	var got []bool
+	for _, record := range fixture.statements() {
+		got = append(got, record.IsLastInUnit)
+	}
+	if want := []bool{false, true, false, true, false}; !slices.Equal(got, want) {
+		t.Errorf("last in unit %v, want %v", got, want)
+	}
+}
+
+// A statement whose ReadyForQuery never came is still sent when the
+// session ends, not marked last.
+func TestDeferredStatementIsSentAtSessionEnd(t *testing.T) {
+	fixture := newObserverFixture(t).ready()
+	fixture.client(&pgproto3.Parse{Query: "SELECT 1"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Flush{})
+	fixture.server(&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, complete("SELECT 0"))
+	if got := len(fixture.statements()); got != 0 {
+		t.Fatalf("%d records before the unit's end, want the statement deferred", got)
+	}
+	fixture.observer.flushDeferred(false)
+	statements := fixture.statements()
+	if len(statements) != 1 || statements[0].IsLastInUnit {
+		t.Fatalf("records after the flush: %+v, want one not marked last", statements)
 	}
 }
 

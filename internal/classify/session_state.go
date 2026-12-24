@@ -170,11 +170,12 @@ type heldRead struct {
 }
 
 // isHoldable reports whether a read is in a unit that can still write
-// after it: an explicit transaction block, or a statement of a simple
-// Query, which may be one implicit transaction with the statements after
-// it.
+// after it: an explicit transaction block, a statement of a simple Query,
+// which may be one implicit transaction with the statements after it, or
+// an extended-protocol statement that wasn't the last before its unit's
+// ReadyForQuery, which pipelined Executes before one Sync are.
 func (s *sessionState) isHoldable(record model.StatementRecord) bool {
-	return record.StatusBefore == 'T' || s.isUnitExplicitBlock || record.QueryIndex >= 0
+	return record.StatusBefore == 'T' || s.isUnitExplicitBlock || record.QueryIndex >= 0 || !record.IsLastInUnit
 }
 
 // noteWrites records the tables a statement could have written in the

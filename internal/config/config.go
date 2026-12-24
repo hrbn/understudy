@@ -111,6 +111,7 @@ type Config struct {
 		CacheEntries     int      `yaml:"cache_entries"`
 		WorkerChannel    int      `yaml:"worker_channel"`
 		MaxInflightBytes ByteSize `yaml:"max_inflight_bytes"`
+		MaxHeldBytes     ByteSize `yaml:"max_held_bytes"`
 		DeniedViews      []string `yaml:"denied_views"`
 		AllowedFunctions []string `yaml:"allowed_functions"`
 	} `yaml:"classify"`
@@ -320,6 +321,9 @@ func (c Config) Validate() error {
 		if counts[key] <= 0 {
 			problems = append(problems, key+" must be positive")
 		}
+	}
+	if c.Classify.MaxHeldBytes <= 0 {
+		problems = append(problems, "classify.max_held_bytes must be positive")
 	}
 	if c.Recheck.BudgetFraction <= 0 || c.Recheck.BudgetFraction > 1 {
 		problems = append(problems, "recheck.budget_fraction must be above 0 and at most 1")

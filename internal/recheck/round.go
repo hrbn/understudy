@@ -86,9 +86,18 @@ type Round struct {
 //
 // A timeout or infrastructure error on either side ends the candidate as
 // unresolved, and so does reaching MaxRounds.
-func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
+//
+// reserved is a timeout the caller already reserved from the budget for the
+// first primary read, as the scheduler does; Run uses it for that read, or
+// returns it unused when it ends first. Zero means Run reserves its own.
+func (r *Round) Run(ctx context.Context, candidate model.Candidate, reserved time.Duration) Resolution {
 	primaryResult, shadowResult := candidate.P0, candidate.S
 	var resolution Resolution
+	defer func() {
+		if reserved > 0 { // the first read never ran
+			r.Budget.Settle(reserved, 0)
+		}
+	}()
 	// A first pass that failed for a reason other than the query itself (a
 	// timeout, a lock, a lost connection) says nothing about the data, so it
 	// can't be confirmed. Dispatch shouldn't offer one; this guards the
@@ -103,7 +112,7 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
 	}
 	for round := 1; round <= r.MaxRounds; round++ {
 		resolution.Rounds = round
-		confirming, ended, hasEnded := r.readPrimary(ctx, &resolution, candidate.Query, primaryResult.Duration, "recheck")
+		confirming, ended, hasEnded := r.readPrimary(ctx, &resolution, candidate.Query, primaryResult.Duration, &reserved, "recheck")
 		if hasEnded {
 			return ended
 		}
@@ -119,7 +128,7 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
 			if !r.wait(ctx, r.ConfirmDelay) {
 				return r.end(resolution, outcome.Unresolved, "stopped before the confirming reread")
 			}
-			reread, ended, hasEnded := r.readPrimary(ctx, &resolution, candidate.Query, primaryResult.Duration, "confirming reread")
+			reread, ended, hasEnded := r.readPrimary(ctx, &resolution, candidate.Query, primaryResult.Duration, nil, "confirming reread")
 			if hasEnded {
 				return ended
 			}
@@ -157,12 +166,20 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
 	return r.end(resolution, outcome.Unresolved, "data kept changing")
 }
 
-// readPrimary runs one budgeted primary read. When the read can't be used,
-// hasEnded is true and ended is the candidate's resolution.
+// readPrimary runs one budgeted primary read. When reserved points to a
+// timeout already reserved, the read uses it and sets it to zero;
+// otherwise it reserves its own. When the read can't be used, hasEnded is
+// true and ended is the candidate's resolution.
 func (r *Round) readPrimary(ctx context.Context, resolution *Resolution, query model.Query, estimate time.Duration,
-	purpose string,
+	reserved *time.Duration, purpose string,
 ) (result model.Result, ended Resolution, hasEnded bool) {
-	timeout, isAdmitted := r.Budget.Reserve(estimate)
+	timeout, isAdmitted := time.Duration(0), false
+	if reserved != nil && *reserved > 0 {
+		timeout, isAdmitted = *reserved, true
+		*reserved = 0
+	} else {
+		timeout, isAdmitted = r.Budget.Reserve(estimate)
+	}
 	if !isAdmitted {
 		return model.Result{}, r.end(*resolution, outcome.UnverifiedBudget, "budget refused the "+purpose), true
 	}

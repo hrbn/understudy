@@ -24,6 +24,10 @@ type Config struct {
 	Workers          int
 	WorkerChannel    int
 	MaxInflightBytes int64
+	// MaxHeldBytes bounds the reads held until their unit ends, apart from
+	// MaxInflightBytes, so held reads can't fill the allowance the records
+	// that release them need.
+	MaxHeldBytes     int64
 	CacheEntries     int
 	Allowlist        []string
 	Ignore           []string
@@ -48,6 +52,7 @@ type Classifier struct {
 
 	channels    []chan model.StatementRecord
 	inflight    atomic.Int64
+	held        atomic.Int64 // bytes of held reads, bounded by MaxHeldBytes
 	nextJobID   atomic.Uint64
 	parseCache  *lru[sqlHash, parsedSQL]
 	ruleCache   *lru[ruleKey, analysis]
@@ -390,12 +395,18 @@ func (w *worker) classifyRecord(state *sessionState, record model.StatementRecor
 	}
 	if record.Reason != 0 && record.SQL == "" {
 		state.applyStub(record)
-		return
+	} else {
+		state.noteWrites(record, result)
+		state.applyStatement(record, result, w.classifier.lists)
+		if result.effect != nil && result.effect.kind == effectEnd {
+			w.releaseHeld(state, isRollback(record))
+		}
 	}
-	state.noteWrites(record, result)
-	state.applyStatement(record, result, w.classifier.lists)
-	if result.effect != nil && result.effect.kind == effectEnd {
-		w.releaseHeld(state, isRollback(record))
+	// The ReadyForQuery after an extended-protocol statement closed its
+	// unit. Several Executes before one Sync were one implicit transaction,
+	// which a failed statement, always the last, rolled back.
+	if record.QueryIndex < 0 && record.IsLastInUnit {
+		w.releaseHeld(state, record.SQLSTATE.Failed())
 	}
 }
 
@@ -407,17 +418,17 @@ func isRollback(record model.StatementRecord) bool {
 }
 
 // maxHeldPerSession bounds one session's held reads, next to the global
-// bound the in-flight byte limit gives.
+// bound classify.max_held_bytes gives.
 const maxHeldPerSession = 1024
 
 // hold keeps a prefix read's job until its unit ends. Its cost counts
-// against classify.max_inflight_bytes; past that bound, or past
+// against classify.max_held_bytes; past that bound, or past
 // maxHeldPerSession, the read is dropped with hold_full.
 func (w *worker) hold(state *sessionState, record model.StatementRecord, job model.Job, shape string, tables []uint32) {
 	cost := recordCost(record)
-	if len(state.heldReads) >= maxHeldPerSession || w.classifier.inflight.Add(cost) > w.classifier.config.MaxInflightBytes {
+	if len(state.heldReads) >= maxHeldPerSession || w.classifier.held.Add(cost) > w.classifier.config.MaxHeldBytes {
 		if len(state.heldReads) < maxHeldPerSession {
-			w.classifier.inflight.Add(-cost)
+			w.classifier.held.Add(-cost)
 		}
 		w.classifier.outcomes.Outcome(shape, outcome.Eligible, outcome.Dropped, outcome.HoldFull)
 		return
@@ -431,7 +442,7 @@ func (w *worker) hold(state *sessionState, record model.StatementRecord, job mod
 // The unit's write set is cleared.
 func (w *worker) releaseHeld(state *sessionState, isRolledBack bool) {
 	for _, held := range state.heldReads {
-		w.classifier.inflight.Add(-held.cost)
+		w.classifier.held.Add(-held.cost)
 		if !isRolledBack && state.hasWrittenAny(held.tables) {
 			w.classifier.outcomes.Outcome(held.shape, outcome.Eligible, outcome.Skipped, outcome.OwnWrite)
 			continue
@@ -446,7 +457,7 @@ func (w *worker) releaseHeld(state *sessionState, isRolledBack bool) {
 // dropHeld counts the session's held reads as dropped with drain.
 func (w *worker) dropHeld(state *sessionState) {
 	for _, held := range state.heldReads {
-		w.classifier.inflight.Add(-held.cost)
+		w.classifier.held.Add(-held.cost)
 		w.classifier.outcomes.Outcome(held.shape, outcome.Eligible, outcome.Dropped, outcome.Drain)
 	}
 	state.heldReads = nil

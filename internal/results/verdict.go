@@ -54,7 +54,7 @@ type Verdict struct {
 	// FailingShapes are the shapes with a failing class, sorted.
 	FailingShapes []string
 	// EligibleReads counts statements of eligible or unknown kind after the
-	// warm-up; CoveredReads, those of them in shapes with at least
+	// warm-up; CoveredReads, the eligible ones in shapes with at least
 	// MinSamplesPerShape shadowed executions.
 	EligibleReads int64
 	CoveredReads  int64
@@ -72,19 +72,21 @@ type Verdict struct {
 // verdict) to the steady-state counts of summary. The warm-up is ignored.
 //
 // Coverage is CoveredReads over EligibleReads. A statement whose kind is
-// unknown (dropped before classification) is in the denominator and never
-// covered, so a run that drops many records can't report high coverage.
+// unknown (dropped before classification, or from another database or
+// before the catalog loaded) is in the denominator and never covered, even
+// in a shape that has enough shadowed executions, so a run that can't
+// classify many statements can't report high coverage.
 // The other and unknown shapes are never covered: neither is one query
 // shape. A run with no eligible reads has no coverage.
 func Compute(summary Summary, config VerdictConfig) Verdict {
 	verdict := Verdict{Config: config}
 	hasConfirmed, hasColumnShape := false, false
 	for _, shape := range summary.Shapes {
-		reads := shape.Counts.ByKind[outcome.Eligible] + shape.Counts.ByKind[outcome.Unknown]
-		verdict.EligibleReads += reads
+		eligible := shape.Counts.ByKind[outcome.Eligible]
+		verdict.EligibleReads += eligible + shape.Counts.ByKind[outcome.Unknown]
 		isOneShape := shape.Fingerprint != OtherShape && shape.Fingerprint != UnknownShape
 		if isOneShape && shape.Counts.Shadowed >= int64(config.MinSamplesPerShape) {
-			verdict.CoveredReads += reads
+			verdict.CoveredReads += eligible
 		}
 		isFailing := false
 		for class, count := range shape.Classes {

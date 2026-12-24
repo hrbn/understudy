@@ -93,6 +93,19 @@ func TestVerdictCountsUnknownKindAsUncovered(t *testing.T) {
 	}
 }
 
+// A real shape can carry unknown-kind statements too: one from another
+// database, or seen before the catalog loaded, keeps its fingerprint. They
+// stay uncovered even when the shape has enough shadowed executions.
+func TestVerdictCountsUnknownKindInACoveredShapeAsUncovered(t *testing.T) {
+	shape := shapeWith("a", 20, 20, nil)
+	shape.Counts.ByKind[outcome.Unknown] = 80
+	verdict := Compute(Summary{Shapes: []Shape{shape}}, testVerdictConfig)
+	if verdict.EligibleReads != 100 || verdict.CoveredReads != 20 || verdict.Result != NotEnoughEvidence {
+		t.Fatalf("eligible %d, covered %d, verdict %v; want 100, 20 and not enough evidence",
+			verdict.EligibleReads, verdict.CoveredReads, verdict.Result)
+	}
+}
+
 func TestVerdictNeverCoversTheOtherShape(t *testing.T) {
 	summary := Summary{Shapes: []Shape{shapeWith(OtherShape, 100, 100, nil)}}
 	if verdict := Compute(summary, testVerdictConfig); verdict.Coverage != 0 || verdict.Result != NotEnoughEvidence {

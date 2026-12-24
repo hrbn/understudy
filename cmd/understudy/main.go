@@ -222,8 +222,9 @@ func assembleShadowPath(cfg config.Config, store *results.Store, budget *recheck
 
 	path.classifier = classify.New(classify.Config{
 		Workers: cfg.Classify.Workers, WorkerChannel: cfg.Classify.WorkerChannel,
-		MaxInflightBytes: int64(cfg.Classify.MaxInflightBytes), CacheEntries: cfg.Classify.CacheEntries,
-		Allowlist: cfg.Settings.Allowlist, Ignore: cfg.Settings.Ignore,
+		MaxInflightBytes: int64(cfg.Classify.MaxInflightBytes), MaxHeldBytes: int64(cfg.Classify.MaxHeldBytes),
+		CacheEntries: cfg.Classify.CacheEntries,
+		Allowlist:    cfg.Settings.Allowlist, Ignore: cfg.Settings.Ignore,
 		DeniedViews: cfg.Classify.DeniedViews, AllowedFunctions: cfg.Classify.AllowedFunctions,
 	}, path.primaryLoader.Snapshot, path.admission, store, clock, logger)
 

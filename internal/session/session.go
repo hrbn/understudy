@@ -212,6 +212,7 @@ func (s *Session) finish() {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.observer.flushDeferred(false)
 	s.server.Records.SendFinal(ctx, s.observer.emitter.sessionEnd())
 	s.observer.release()
 }
