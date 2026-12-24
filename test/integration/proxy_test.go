@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/hrbn/understudy/internal/pgtest"
+	"github.com/hrbn/understudy/internal/report"
 )
 
 // End-to-end tests through the proxy binary (design item 77, milestone 1
@@ -440,6 +441,7 @@ func testDrainUnderLoad(t *testing.T, cluster *pgtest.Cluster) {
 	if exitCode != 0 {
 		t.Errorf("proxy exit code %d, want 0", exitCode)
 	}
+	checkReportAccounting(t, proxy.FinalReport(t))
 
 	var committed []int64
 	stopCounts := map[string]int{}
@@ -464,6 +466,33 @@ func testDrainUnderLoad(t *testing.T, cluster *pgtest.Cluster) {
 	if found != len(committed) {
 		t.Fatalf("%d of %d committed IDs are on the primary", found, len(committed))
 	}
+}
+
+// checkReportAccounting checks the final report's accounting identity:
+// across the warm-up and the steady state, every statement seen was
+// shadowed, skipped or dropped, so the drain counted each one once.
+func checkReportAccounting(t *testing.T, final report.Report) {
+	t.Helper()
+	if final.Interim {
+		t.Error("the final report is marked interim")
+	}
+	seen := final.Counts.Seen + final.Warmup.Seen
+	decided := final.Counts.Shadowed + final.Warmup.Shadowed
+	for _, counts := range []report.Counts{final.Counts, final.Warmup} {
+		for _, count := range counts.Skipped {
+			decided += count
+		}
+		for _, count := range counts.Dropped {
+			decided += count
+		}
+	}
+	if seen == 0 {
+		t.Error("the final report counted no statements")
+	}
+	if seen != decided {
+		t.Errorf("report counts %d statements seen and %d shadowed, skipped or dropped", seen, decided)
+	}
+	t.Logf("report %s: verdict %s %v, %d statements seen", final.Run.ID, final.Verdict.Result, final.Verdict.Reasons, seen)
 }
 
 func commitID(ctx context.Context, conn *pgx.Conn, id int64, client int) error {

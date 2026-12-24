@@ -7,7 +7,7 @@ PG_SHADOW_VERSION  ?= 19
 
 export PG_PRIMARY_VERSION PG_SHADOW_VERSION
 
-.PHONY: build test fuzz lint it conformance bench
+.PHONY: build test fuzz lint it it-aa-full conformance bench demo demo-aa demo-down docker check-links
 
 build:
 	$(GO) build ./...
@@ -30,10 +30,17 @@ lint:
 	golangci-lint run --build-tags integration,conformance
 
 it:
-	$(GO) test -tags integration -timeout 60m -count 1 ./...
+	$(GO) test -tags integration -timeout 120m -count 1 ./...
 
-# pgx's tests, a psql session and pgbench through the proxy (design item 78).
-# Needs Docker, git and network access to clone pgx.
+# The A/A run at 1 million shadowed reads (G3), on equal majors. About two
+# hours at the load generator's default rate.
+it-aa-full:
+	PG_SHADOW_VERSION=$(PG_PRIMARY_VERSION) UNDERSTUDY_IT_AA_SHADOWED=1000000 \
+		$(GO) test -tags integration -timeout 4h -count 1 -v -run '^TestAAReplica$$' ./test/integration/
+
+# pgx's and psycopg's tests, a psql session and pgbench through the proxy
+# (design item 78).
+# Needs Docker, git and network access to clone pgx and install psycopg.
 conformance:
 	$(GO) test -tags conformance -timeout 60m -count 1 -v ./test/conformance/
 
@@ -41,3 +48,30 @@ conformance:
 # About 45 minutes with the defaults; see bench/run.sh for the settings.
 bench:
 	bench/run.sh
+
+COMPOSE = docker compose -f deploy/compose/docker-compose.yml
+
+# The demo: a Postgres 18 primary, a Postgres 19 shadow with planted
+# defects, the proxy, the load generator, Prometheus (:9090) and Grafana
+# (:3000). Reports are written to deploy/compose/reports.
+demo:
+	deploy/compose/gen-certs.sh
+	$(COMPOSE) up --build
+
+# The A/A demo: a Postgres 18 shadow with the primary's schema, in its own
+# Compose project so its volumes don't mix with the demo's.
+demo-aa:
+	deploy/compose/gen-certs.sh
+	UNDERSTUDY_SHADOW_VERSION=18 UNDERSTUDY_SHADOW_SCHEMA=primary $(COMPOSE) -p understudy-aa up --build
+
+demo-down:
+	$(COMPOSE) down -v
+	$(COMPOSE) -p understudy-aa down -v
+
+docker:
+	docker build -f deploy/docker/Dockerfile.proxy -t understudy:dev .
+	docker build -f deploy/docker/Dockerfile.loadgen -t understudy-loadgen:dev .
+
+# G8: every path the README's skills table links to exists.
+check-links:
+	scripts/check-links.sh

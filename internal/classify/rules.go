@@ -42,6 +42,16 @@ type analysis struct {
 	// aggregate or window call. Rule 4 judges these by their RowDescription
 	// type, which only the record has.
 	outputAggregates []int
+	// readTables are the tables a read depends on, through views and SQL
+	// function bodies, with their partitions and inheritance children.
+	readTables []uint32
+	// writeTargets are the tables a write statement targets directly, with
+	// their partitions and inheritance children. They're meaningful only
+	// when isWriteKnown is set; otherwise the statement could write any
+	// table (DDL, a procedure call, a write through a view or a CTE).
+	// Triggers aren't followed.
+	writeTargets []uint32
+	isWriteKnown bool
 }
 
 // ruleConfig holds the config lists the rules read.
@@ -88,9 +98,80 @@ func analyzeStatement(tree *pg_query.Node, snapshot *catalog.Snapshot, path cata
 	default:
 		checker.flag(ruleStatementKind, outcome.NotSelect)
 		checker.result.canWrite = true
+		checker.resolveWriteTargets(tree, path)
 	}
 	return checker.result
 }
+
+// resolveWriteTargets fills writeTargets for a statement whose only write
+// is to the tables it names: INSERT, UPDATE, DELETE, MERGE and TRUNCATE
+// without data-modifying CTEs, and COPY FROM. A target that isn't in the
+// catalog's relations isn't published, so no shadowed read depends on it.
+// A target that is a view writes through to tables this doesn't follow.
+func (a *analyzer) resolveWriteTargets(tree *pg_query.Node, path catalog.SearchPath) {
+	var targets []*pg_query.RangeVar
+	var with *pg_query.WithClause
+	switch node := tree.GetNode().(type) {
+	case *pg_query.Node_InsertStmt:
+		targets, with = []*pg_query.RangeVar{node.InsertStmt.Relation}, node.InsertStmt.WithClause
+	case *pg_query.Node_UpdateStmt:
+		targets, with = []*pg_query.RangeVar{node.UpdateStmt.Relation}, node.UpdateStmt.WithClause
+	case *pg_query.Node_DeleteStmt:
+		targets, with = []*pg_query.RangeVar{node.DeleteStmt.Relation}, node.DeleteStmt.WithClause
+	case *pg_query.Node_MergeStmt:
+		targets, with = []*pg_query.RangeVar{node.MergeStmt.Relation}, node.MergeStmt.WithClause
+	case *pg_query.Node_TruncateStmt:
+		for _, relation := range node.TruncateStmt.Relations {
+			targets = append(targets, relation.GetRangeVar())
+		}
+	case *pg_query.Node_CopyStmt:
+		if node.CopyStmt.IsFrom {
+			targets = []*pg_query.RangeVar{node.CopyStmt.Relation}
+		}
+	}
+	if len(targets) == 0 || (with != nil && containsWrite(&pg_query.Node{Node: &pg_query.Node_WithClause{WithClause: with}})) {
+		return
+	}
+	for _, target := range targets {
+		if target == nil {
+			return
+		}
+		relation, isFound, isTemporary := a.snapshot.Relation(catalog.Name{Schema: target.Schemaname, Name: target.Relname}, path)
+		switch {
+		case isTemporary || !isFound:
+			continue
+		case relation.Kind == catalog.Table || relation.Kind == catalog.PartitionedTable:
+			a.result.writeTargets = appendFamily(a.result.writeTargets, a.snapshot, relation.OID)
+		default:
+			return
+		}
+	}
+	a.result.isWriteKnown = true
+}
+
+// appendFamily appends a table and every partition or inheritance child
+// under it, so a write to a partition meets a read of its parent and the
+// other way round.
+func appendFamily(tables []uint32, snapshot *catalog.Snapshot, oid uint32) []uint32 {
+	pending := []uint32{oid}
+	seen := map[uint32]bool{}
+	for len(pending) > 0 && len(seen) < maxFamilySize {
+		current := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if seen[current] {
+			continue
+		}
+		seen[current] = true
+		tables = append(tables, current)
+		if relation, found := snapshot.RelationByOID(current); found {
+			pending = append(pending, relation.Children...)
+		}
+	}
+	return tables
+}
+
+// maxFamilySize bounds appendFamily, so a corrupt catalog can't loop.
+const maxFamilySize = 4096
 
 func (a *analyzer) flag(rule int, reason outcome.Reason) {
 	if a.result.reasons[rule] == 0 {
@@ -226,6 +307,7 @@ func (a *analyzer) checkRelation(reference *pg_query.RangeVar, depth int, path c
 	case catalog.MaterializedView:
 		a.flag(ruleRelations, outcome.MaterializedView)
 	case catalog.Table, catalog.PartitionedTable:
+		a.result.readTables = appendFamily(a.result.readTables, a.snapshot, relation.OID)
 		switch {
 		case relation.Persistence != catalog.Permanent:
 			a.flag(ruleRelations, outcome.UnloggedOrTemp)

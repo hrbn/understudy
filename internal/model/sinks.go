@@ -26,6 +26,11 @@ type OutcomeSink interface {
 	Seen()
 	Outcome(shape string, kind outcome.Kind, result outcome.Outcome, reason outcome.Reason)
 	Class(shape string, class outcome.Class, example *Example)
+	// DescribeShape gives a shape's normalized SQL, for the report. The
+	// classifier calls it once per shape it parses.
+	DescribeShape(shape, sql string)
+	// ObserveLatency gives both sides' durations of one shadowed statement.
+	ObserveLatency(primary, shadow time.Duration)
 }
 
 // CandidateSink receives first-pass differences for recheck.

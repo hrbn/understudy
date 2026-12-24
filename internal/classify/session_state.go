@@ -79,6 +79,16 @@ type sessionState struct {
 	// message the proxy can see, so the session is tainted.
 	unitHasUnreportedSet bool
 
+	// heldReads are the reads in the unit's write-free prefix, held until
+	// the unit ends: if the unit writes a table a read depends on, the
+	// shadow would usually apply that write before running the read, so the
+	// read is skipped with own_write instead.
+	heldReads []heldRead
+	// unitWrittenTables are the tables the unit's statements wrote, and
+	// hasUnitUnknownWrite is set when one could have written any table.
+	unitWrittenTables   map[uint32]bool
+	hasUnitUnknownWrite bool
+
 	// pending holds the records of the current simple Query until its
 	// end-of-Query record, so the split can be checked.
 	pending []model.StatementRecord
@@ -127,6 +137,7 @@ func (s *sessionState) startUnit(record model.StatementRecord, snapshot *catalog
 	}
 	s.hasUnit = true
 	s.unitID = record.UnitID
+	s.clearUnitWrites()
 	s.isUnitDirty = false
 	s.isUnitExplicitBlock = false
 	s.unitHasUnreportedSet = false
@@ -147,6 +158,75 @@ func (s *sessionState) defaultIsolation(snapshot *catalog.Snapshot) string {
 		return snapshot.DefaultIsolation(s.user, s.database)
 	}
 	return ""
+}
+
+// heldRead is a shadow job for a read in a unit's write-free prefix,
+// waiting for the unit to end.
+type heldRead struct {
+	job    model.Job
+	shape  string
+	tables []uint32
+	cost   int64
+}
+
+// isHoldable reports whether a read is in a unit that can still write
+// after it: an explicit transaction block, or a statement of a simple
+// Query, which may be one implicit transaction with the statements after
+// it.
+func (s *sessionState) isHoldable(record model.StatementRecord) bool {
+	return record.StatusBefore == 'T' || s.isUnitExplicitBlock || record.QueryIndex >= 0
+}
+
+// noteWrites records the tables a statement could have written in the
+// unit. A failed statement keeps no change: in a block, the failure aborts
+// the transaction.
+func (s *sessionState) noteWrites(record model.StatementRecord, result statementResult) {
+	if record.SQLSTATE.Failed() {
+		return
+	}
+	if result.isUnknown || result.effect == nil {
+		s.hasUnitUnknownWrite = true
+		return
+	}
+	switch result.effect.kind {
+	case effectRead:
+		if result.canWrite {
+			s.hasUnitUnknownWrite = true
+		}
+	case effectOther:
+		if !result.isWriteKnown {
+			s.hasUnitUnknownWrite = true
+			return
+		}
+		if s.unitWrittenTables == nil {
+			s.unitWrittenTables = map[uint32]bool{}
+		}
+		for _, table := range result.writeTargets {
+			s.unitWrittenTables[table] = true
+		}
+	}
+}
+
+// hasWrittenAny reports whether the unit wrote, or could have written, one
+// of the tables. A read of no table can't see a write.
+func (s *sessionState) hasWrittenAny(tables []uint32) bool {
+	if len(tables) == 0 {
+		return false
+	}
+	if s.hasUnitUnknownWrite {
+		return true
+	}
+	for _, table := range tables {
+		if s.unitWrittenTables[table] {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sessionState) clearUnitWrites() {
+	clear(s.unitWrittenTables)
+	s.hasUnitUnknownWrite = false
 }
 
 // isReadCommitted reports whether the unit's isolation level gives each
@@ -260,6 +340,11 @@ type statementResult struct {
 	// isUnknown is set when the statement's SQL couldn't be parsed or
 	// matched, so it might have done anything.
 	isUnknown bool
+	// readTables, writeTargets and isWriteKnown come from the rule
+	// analysis (see analysis).
+	readTables   []uint32
+	writeTargets []uint32
+	isWriteKnown bool
 }
 
 // applyStatement updates the session and unit after a statement, from its
@@ -384,6 +469,7 @@ func (s *sessionState) applyStub(record model.StatementRecord) {
 	tag := strings.ToUpper(record.CommandTag)
 	if !strings.HasPrefix(tag, "SELECT") {
 		s.isUnitDirty = true
+		s.hasUnitUnknownWrite = true
 	}
 	if strings.HasPrefix(tag, "SET") || strings.HasPrefix(tag, "RESET") || strings.HasPrefix(tag, "DISCARD") {
 		s.isTainted = true

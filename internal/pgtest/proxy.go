@@ -5,6 +5,7 @@ package pgtest
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -23,6 +24,8 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 	"go.yaml.in/yaml/v3"
+
+	"github.com/hrbn/understudy/internal/report"
 )
 
 var (
@@ -57,6 +60,9 @@ func ProxyBinary(t testing.TB) string {
 type Proxy struct {
 	Port     int
 	AdminURL string
+	// ReportDir is the run's report.dir, in the test's temporary directory
+	// unless overrides set report.
+	ReportDir string
 
 	cluster  *Cluster
 	command  *exec.Cmd
@@ -122,6 +128,7 @@ func StartProxy(t testing.TB, cluster *Cluster, overrides map[string]any) *Proxy
 			"shadow_catalog_dsn": shadowDSN(t, cluster, RoleCatalog),
 		},
 		"replication": map[string]any{"publication": Publication, "subscription": Subscription},
+		"report":      map[string]any{"dir": filepath.Join(directory, "reports")},
 	}
 	for key, value := range overrides {
 		settings[key] = value
@@ -135,12 +142,19 @@ func StartProxy(t testing.TB, cluster *Cluster, overrides map[string]any) *Proxy
 		t.Fatal(err)
 	}
 
+	reportDir := filepath.Join(directory, "reports")
+	if report, isMap := settings["report"].(map[string]any); isMap {
+		if dir, isString := report["dir"].(string); isString {
+			reportDir = dir
+		}
+	}
 	proxy := &Proxy{
-		Port:     proxyPort,
-		AdminURL: fmt.Sprintf("http://127.0.0.1:%d", adminPort),
-		cluster:  cluster,
-		output:   &lockedBuffer{},
-		exited:   make(chan struct{}),
+		Port:      proxyPort,
+		AdminURL:  fmt.Sprintf("http://127.0.0.1:%d", adminPort),
+		ReportDir: reportDir,
+		cluster:   cluster,
+		output:    &lockedBuffer{},
+		exited:    make(chan struct{}),
 	}
 	proxy.command = exec.CommandContext(context.Background(), ProxyBinary(t), "-config", configFile)
 	proxy.command.Stdout = proxy.output
@@ -197,6 +211,37 @@ func (p *Proxy) DSN(extra string) string {
 
 // Output returns what the proxy has logged so far.
 func (p *Proxy) Output() string { return p.output.String() }
+
+// FinalReport reads the run's final JSON report, which the proxy writes
+// during the drain.
+func (p *Proxy) FinalReport(t testing.TB) report.Report {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(p.ReportDir, "report-*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var finals []string
+	for _, path := range paths {
+		if !strings.HasSuffix(path, ".interim.json") {
+			finals = append(finals, path)
+		}
+	}
+	if len(finals) != 1 {
+		t.Fatalf("report.dir holds final reports %v, want one", finals)
+	}
+	data, err := os.ReadFile(finals[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded report.Report
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("%s: %v", finals[0], err)
+	}
+	if _, err := os.Stat(strings.TrimSuffix(finals[0], ".json") + ".md"); err != nil {
+		t.Errorf("no Markdown report next to %s: %v", finals[0], err)
+	}
+	return decoded
+}
 
 // ResidentBytes reads the proxy's resident set size with ps, which reports
 // KiB on Linux and macOS.
@@ -296,6 +341,13 @@ type ContainerFile struct {
 // may not have.
 func (c *Cluster) RunOnHostNetwork(t testing.TB, timeout time.Duration, files []ContainerFile, command ...string) (string, int) {
 	t.Helper()
+	return RunImageOnHostNetwork(t, "postgres:"+c.PrimaryVersion, timeout, files, command...)
+}
+
+// RunImageOnHostNetwork is RunOnHostNetwork with another image, for client
+// libraries the Postgres image doesn't have.
+func RunImageOnHostNetwork(t testing.TB, image string, timeout time.Duration, files []ContainerFile, command ...string) (string, int) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	containerFiles := make([]testcontainers.ContainerFile, 0, len(files))
@@ -304,7 +356,7 @@ func (c *Cluster) RunOnHostNetwork(t testing.TB, timeout time.Duration, files []
 			Reader: bytes.NewReader(file.Data), ContainerFilePath: file.Path, FileMode: 0o644,
 		})
 	}
-	runner, err := testcontainers.Run(ctx, "postgres:"+c.PrimaryVersion,
+	runner, err := testcontainers.Run(ctx, image,
 		testcontainers.WithFiles(containerFiles...),
 		testcontainers.WithHostConfigModifier(func(hostConfig *container.HostConfig) { hostConfig.NetworkMode = "host" }),
 		testcontainers.WithCmd(command...),

@@ -1,0 +1,131 @@
+# The Understudy demo: a Postgres 18 primary, a Postgres 19 shadow with
+# planted defects, the proxy between the load generator and the primary,
+# and Prometheus and Grafana.
+#
+#   make demo      # gen-certs.sh, then docker compose up --build
+#   make demo-aa   # the A/A run: a Postgres 18 shadow with the primary's schema
+#
+# The passwords below are for a local demo only. Override them through the
+# environment for anything else.
+name: understudy
+
+x-passwords: &passwords
+  PGPASSWORD: ${POSTGRES_PASSWORD:-demo-superuser}
+  LEDGER_PASSWORD: ${LEDGER_PASSWORD:-demo-ledger}
+  UNDERSTUDY_RECHECK_PASSWORD: ${UNDERSTUDY_RECHECK_PASSWORD:-demo-recheck}
+  UNDERSTUDY_CATALOG_PASSWORD: ${UNDERSTUDY_CATALOG_PASSWORD:-demo-catalog}
+  UNDERSTUDY_REPL_PASSWORD: ${UNDERSTUDY_REPL_PASSWORD:-demo-repl}
+  UNDERSTUDY_SHADOW_PASSWORD: ${UNDERSTUDY_SHADOW_PASSWORD:-demo-shadow}
+
+services:
+  primary:
+    image: postgres:18
+    entrypoint: ["/entrypoint.sh"]
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "hba_file=/etc/postgresql/pg_hba.conf"]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-demo-superuser}
+      POSTGRES_DB: ledger
+    volumes:
+      - ./primary/entrypoint.sh:/entrypoint.sh:ro
+      - ./primary/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./primary/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./certs:/certs:ro
+      - primary-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "ledger"]
+      interval: 2s
+      retries: 30
+
+  # UNDERSTUDY_SHADOW_VERSION and UNDERSTUDY_SHADOW_SCHEMA select the A/A
+  # shadow (18, primary) instead of the planted defects (19, shadow).
+  shadow:
+    image: postgres:${UNDERSTUDY_SHADOW_VERSION:-19}
+    command: ["postgres", "-c", "max_logical_replication_workers=8"]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-demo-superuser}
+      POSTGRES_DB: ledger
+    volumes:
+      - ./certs:/certs:ro
+      - shadow-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "ledger"]
+      interval: 2s
+      retries: 30
+
+  setup:
+    image: postgres:18
+    entrypoint: ["/setup/setup.sh"]
+    environment:
+      <<: *passwords
+      UNDERSTUDY_SHADOW_SCHEMA: ${UNDERSTUDY_SHADOW_SCHEMA:-shadow}
+    volumes:
+      - ./setup:/setup:ro
+      - ./primary/schema.sql:/schemas/primary.sql:ro
+      - ./shadow/schema.sql:/schemas/shadow.sql:ro
+      - ../sql:/roles:ro
+      - ./certs:/certs:ro
+    depends_on:
+      primary: {condition: service_healthy}
+      shadow: {condition: service_healthy}
+
+  proxy:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.proxy
+    command: ["-config", "/etc/understudy/config.yaml"]
+    # The image runs as a non-root user. The demo's key is bind-mounted with
+    # mode 0600 and owned by the host user, which the proxy requires, so the
+    # demo container runs as root to read it.
+    user: "0:0"
+    environment:
+      UNDERSTUDY_RECHECK_DSN: "host=primary dbname=ledger user=understudy_recheck password=${UNDERSTUDY_RECHECK_PASSWORD:-demo-recheck} sslmode=verify-full sslrootcert=/etc/understudy/ca.pem"
+      UNDERSTUDY_CATALOG_DSN: "host=primary dbname=ledger user=understudy_catalog password=${UNDERSTUDY_CATALOG_PASSWORD:-demo-catalog} sslmode=verify-full sslrootcert=/etc/understudy/ca.pem"
+      UNDERSTUDY_SHADOW_DSN: "host=shadow dbname=ledger user=understudy_shadow password=${UNDERSTUDY_SHADOW_PASSWORD:-demo-shadow} sslmode=disable"
+      UNDERSTUDY_SHADOW_CATALOG_DSN: "host=shadow dbname=ledger user=understudy_catalog password=${UNDERSTUDY_CATALOG_PASSWORD:-demo-catalog} sslmode=disable"
+    volumes:
+      - ../../examples/config.yaml:/etc/understudy/config.yaml:ro
+      - ./certs/ca.pem:/etc/understudy/ca.pem:ro
+      - ./certs/primary.pem:/etc/understudy/primary.pem:ro
+      - ./certs/primary.key:/etc/understudy/primary.key:ro
+      - ./reports:/reports
+    ports:
+      - "6432:6432"
+      - "9187:9187"
+    depends_on:
+      setup: {condition: service_completed_successfully}
+    stop_grace_period: 30s
+
+  loadgen:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.loadgen
+    environment:
+      UNDERSTUDY_LOADGEN_DSN: "host=proxy port=6432 dbname=ledger user=ledger password=${LEDGER_PASSWORD:-demo-ledger} sslmode=verify-full sslrootcert=/certs/ca.pem"
+    volumes:
+      - ./certs/ca.pem:/certs/ca.pem:ro
+    depends_on:
+      proxy: {condition: service_healthy}
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/understudy.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on: [prometheus]
+
+volumes:
+  primary-data:
+  shadow-data:

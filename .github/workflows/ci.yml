@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: golangci/golangci-lint-action@v10
+      - uses: golangci/golangci-lint-action@v10.0.0
         with:
           # Built from source with the Go version in go.mod: the release
           # binaries are built with an older Go and refuse a newer module.
@@ -61,5 +61,5 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Conformance (pgx, psql, pgbench through the proxy)
+      - name: Conformance (pgx, psycopg, psql, pgbench through the proxy)
         run: make conformance
