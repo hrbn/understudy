@@ -513,7 +513,7 @@ func plantedFailures(result *tally) []string {
 }
 
 func isQueryFailureReason(reason string) bool {
-	for _, prefix := range []string{"primary recheck failed", "shadow recheck failed", "stamp failed"} {
+	for _, prefix := range []string{"primary recheck failed", "primary confirming reread failed", "shadow recheck failed", "stamp failed"} {
 		if strings.HasPrefix(reason, prefix) {
 			return true
 		}
@@ -967,4 +967,32 @@ func (h *harness) writeCSV(name string, header []string, rows [][]string) {
 		h.t.Fatal(err)
 	}
 	h.t.Logf("wrote %s", path)
+}
+
+// TestPlantedFailuresAcceptQueryFailures checks that a planted read whose
+// recheck query failed counts as rare and acceptable, whichever primary read
+// failed, while one that saw its data change fails the harness. CI once
+// failed on a confirming reread's statement timeout.
+func TestPlantedFailuresAcceptQueryFailures(t *testing.T) {
+	cases := []struct {
+		reason     string
+		shouldPass bool
+	}{
+		{"primary recheck failed with 57014", true},
+		{"primary confirming reread failed with 57014", true},
+		{"shadow recheck failed with 57014", true},
+		{"stamp failed: context deadline exceeded", true},
+		{"data kept changing", false},
+	}
+	for _, testCase := range cases {
+		result := &tally{
+			plantedReads:      538,
+			plantedConfirmed:  537,
+			plantedUnresolved: map[string]int{testCase.reason: 1},
+		}
+		failures := plantedFailures(result)
+		if isPassing := len(failures) == 0; isPassing != testCase.shouldPass {
+			t.Errorf("%q: failures %v, want passing %v", testCase.reason, failures, testCase.shouldPass)
+		}
+	}
 }

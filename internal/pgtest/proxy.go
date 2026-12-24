@@ -204,9 +204,12 @@ func (p *Proxy) waitReady(t testing.TB) {
 }
 
 // DSN returns a superuser connection string through the proxy. extra is
-// appended, for example "channel_binding=require".
+// appended, for example "channel_binding=require". It names 127.0.0.1, the
+// address the proxy listens on. With localhost, libpq first tries ::1 and
+// then opens a new socket for 127.0.0.1, and psycopg's tests that poll the
+// connection themselves keep waiting on the refused socket.
 func (p *Proxy) DSN(extra string) string {
-	return p.cluster.PrimaryDSNVia("", "localhost", p.Port, extra)
+	return p.cluster.PrimaryDSNVia("", "127.0.0.1", p.Port, extra)
 }
 
 // Output returns what the proxy has logged so far.
