@@ -232,12 +232,15 @@ func TestPrefixShadowing(t *testing.T) {
 		writeSQL      = "UPDATE accounts SET currency = $2 WHERE id = $1"
 		afterWriteSQL = "SELECT id, currency FROM accounts WHERE id = $1"
 	)
-	ctx, stopLoad := context.WithTimeout(t.Context(), 30*time.Second)
-	defer stopLoad()
+	// The load stops between transactions, never by cancelling one: pgx
+	// closes a connection whose query is cancelled, and the proxy then drops
+	// the cut transaction's held reads, which this test's counts don't allow.
+	ctx := t.Context()
+	loadDeadline := time.Now().Add(30 * time.Second)
 	var group sync.WaitGroup
 	var loadErrors errorList
 	for range 4 {
-		conn, err := pgx.Connect(t.Context(), proxy.DSN(""))
+		conn, err := pgx.Connect(ctx, proxy.DSN(""))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -245,7 +248,7 @@ func TestPrefixShadowing(t *testing.T) {
 			defer func() { _ = conn.Close(context.Background()) }()
 			ticker := time.NewTicker(20 * time.Millisecond)
 			defer ticker.Stop()
-			for ctx.Err() == nil {
+			for time.Now().Before(loadDeadline) {
 				<-ticker.C
 				account := 1 + rand.IntN(4000)
 				err := pgx.BeginFunc(ctx, conn, func(transaction pgx.Tx) error {
@@ -260,7 +263,7 @@ func TestPrefixShadowing(t *testing.T) {
 					}
 					return readAll(ctx, transaction, afterWriteSQL, account)
 				})
-				if err != nil && ctx.Err() == nil {
+				if err != nil {
 					loadErrors.add(err)
 					return
 				}
