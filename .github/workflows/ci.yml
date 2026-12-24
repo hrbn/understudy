@@ -52,6 +52,10 @@ jobs:
         env:
           PG_PRIMARY_VERSION: ${{ matrix.versions.primary }}
           PG_SHADOW_VERSION: ${{ matrix.versions.shadow }}
+          # Ten 256 MiB values at once make Postgres use about 7 GB, nearly
+          # all of a runner's memory. 64 MiB is still twice the proxy's
+          # 32 MiB growth limit. The 256 MiB check runs locally.
+          UNDERSTUDY_IT_LARGE_BYTES: "67108864"
         # Prints load, memory, disk and the busiest processes every minute,
         # for a runner that is lost before its log is complete. The 45m test
         # limit is above the usual 30 to 40 minutes.
