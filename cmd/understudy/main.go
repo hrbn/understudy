@@ -269,7 +269,7 @@ func assembleShadowPath(cfg config.Config, store *results.Store, budget *recheck
 	path.scheduler = recheck.NewScheduler(round, budget, store, clock, recheck.SchedulerConfig{
 		Concurrency: cfg.Recheck.Pool, MaxWait: cfg.Recheck.CandidateMaxWait.Std(),
 		MaxCandidateBytes: int(cfg.Recheck.MaxCandidateBytes), ChurnLimit: cfg.Recheck.ChurnLimit,
-		WarmupEnds: store.WarmupEnds(),
+		WarmupEnds: store.WarmupEnds(), MaxShapeRecords: cfg.Results.MaxShapes,
 	}, logger, metrics.Rechecks)
 	dispatcher := shadow.NewDispatcher(store, path.scheduler, path.admission, types, allowed, logger, metrics)
 	path.pool = shadow.NewPool(shadow.WorkerConfig{

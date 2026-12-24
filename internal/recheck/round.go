@@ -33,12 +33,11 @@ type Stamper interface {
 	Stamp(ctx context.Context, after time.Time) (model.LSN, error)
 }
 
-// Budget limits the primary time spent on rechecks. Run is the only caller
-// of TryAcquire, once per round.
+// Budget limits the primary time spent on rechecks. Each primary read
+// reserves its timeout before it starts and settles when it ends.
 type Budget interface {
-	TryAcquire(estimate time.Duration) bool
-	Timeout(p0Duration time.Duration) (time.Duration, bool)
-	Charge(actual time.Duration)
+	Reserve(p0Duration time.Duration) (timeout time.Duration, isAdmitted bool)
+	Settle(reserved, actual time.Duration)
 }
 
 // Resolution is how a candidate ended.
@@ -163,15 +162,12 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate) Resolution {
 func (r *Round) readPrimary(ctx context.Context, resolution *Resolution, query model.Query, estimate time.Duration,
 	purpose string,
 ) (result model.Result, ended Resolution, hasEnded bool) {
-	if !r.Budget.TryAcquire(estimate) {
+	timeout, isAdmitted := r.Budget.Reserve(estimate)
+	if !isAdmitted {
 		return model.Result{}, r.end(*resolution, outcome.UnverifiedBudget, "budget refused the "+purpose), true
 	}
-	timeout, isAdmitted := r.Budget.Timeout(estimate)
-	if !isAdmitted {
-		return model.Result{}, r.end(*resolution, outcome.UnverifiedBudget, "budget below the minimum timeout for the "+purpose), true
-	}
 	result, err := r.Primary.Query(ctx, query, timeout)
-	r.Budget.Charge(result.Duration)
+	r.Budget.Settle(timeout, result.Duration)
 	resolution.PrimaryTime += result.Duration
 	if err != nil {
 		return model.Result{}, r.end(*resolution, outcome.Unresolved, "primary "+purpose+" failed: "+err.Error()), true

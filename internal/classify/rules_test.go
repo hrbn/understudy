@@ -108,6 +108,20 @@ func TestNormalizedTextMasksLiterals(t *testing.T) {
 	if strings.Contains(normalized, "42") || strings.Contains(normalized, "alice") {
 		t.Errorf("normalized = %q still holds a literal", normalized)
 	}
+	// Comments survive Normalize, and applications put identifying data in
+	// them, so they're removed.
+	for _, sql := range []string{
+		"SELECT /* customer: alice@example.com */ name FROM accounts WHERE id = 42",
+		"SELECT name FROM accounts WHERE id = 42 -- customer: alice@example.com",
+		"SELECT name/* customer: alice@example.com */FROM accounts WHERE id = 42",
+		"SELECT name FROM accounts /* a /* nested alice@example.com */ comment */ WHERE id = 42",
+		"-- customer: alice@example.com\nSELECT name FROM accounts WHERE id = 42",
+	} {
+		const want = "SELECT name FROM accounts WHERE id = $1"
+		if normalized := parseSQL(sql, false).statements[0].normalized; normalized != want {
+			t.Errorf("%q normalized to %q, want %q", sql, normalized, want)
+		}
+	}
 	// Normalize can't lex with standard_conforming_strings off, so a
 	// non-standard statement keeps no text rather than risk a half-masked
 	// literal.

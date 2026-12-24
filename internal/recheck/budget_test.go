@@ -19,67 +19,106 @@ func newTestBudget() (*TimeBudget, *testutil.ManualClock) {
 	return NewTimeBudget(testBudgetConfig, clock, BudgetMetrics{}), clock
 }
 
-// Under random interleavings, where each recheck charge follows a successful
-// TryAcquire and Timeout and is at most the timeout, recheck spending stays
-// within Fraction of the observed time plus one maximum timeout, and nothing
-// is admitted while the balance is negative.
+// Under random interleavings, with several reads reserved at once and each
+// settled with at most its timeout, recheck spending stays within Fraction
+// of the observed time, and nothing is admitted while the balance is
+// negative.
 func TestBudgetSpendingStaysWithinTheFraction(t *testing.T) {
 	for seed := range uint64(50) {
 		random := rand.New(rand.NewPCG(seed, 1))
 		budget, clock := newTestBudget()
 		var observed, recheckSpent time.Duration
+		var open []time.Duration // timeouts of reads not yet settled
 		for range 5_000 {
-			switch random.IntN(3) {
+			switch random.IntN(4) {
 			case 0:
 				d := time.Duration(random.IntN(50_000)) * time.Microsecond
 				budget.ObservePrimary(d)
 				observed += d
 			case 1:
 				clock.Advance(time.Duration(random.IntN(500)) * time.Millisecond)
-			default:
+			case 2:
 				p0 := time.Duration(random.IntN(20_000)) * time.Microsecond
 				isNegative := budget.Available() < 0
-				if !budget.TryAcquire(p0) {
+				timeout, isAdmitted := budget.Reserve(p0)
+				if !isAdmitted {
 					continue
 				}
 				if isNegative {
 					t.Fatalf("seed %d: admitted with a negative balance", seed)
 				}
-				timeout, isAdmitted := budget.Timeout(p0)
-				if !isAdmitted {
+				open = append(open, timeout)
+			default:
+				if len(open) == 0 {
 					continue
 				}
+				i := random.IntN(len(open))
+				timeout := open[i]
+				open = append(open[:i], open[i+1:]...)
 				actual := time.Duration(random.Int64N(int64(timeout) + 1))
-				budget.Charge(actual)
+				budget.Settle(timeout, actual)
 				recheckSpent += actual
 			}
 		}
-		limit := time.Duration(testBudgetConfig.Fraction*float64(observed)) + testBudgetConfig.MaxTimeout
-		if recheckSpent > limit {
+		if limit := time.Duration(testBudgetConfig.Fraction * float64(observed)); recheckSpent > limit {
 			t.Fatalf("seed %d: rechecks spent %v of %v observed, over the limit %v", seed, recheckSpent, observed, limit)
 		}
 	}
 }
 
+// Two rechecks that start together can't both be admitted on the same
+// earnings: the first one's timeout is reserved before the second asks.
+func TestBudgetReservationsDontShareEarnings(t *testing.T) {
+	budget, _ := newTestBudget()
+	budget.ObservePrimary(time.Second) // earns 10 ms
+	first, isAdmitted := budget.Reserve(time.Millisecond)
+	if !isAdmitted || first != 10*time.Millisecond {
+		t.Fatalf("first Reserve = %v, %v, want 10ms, true", first, isAdmitted)
+	}
+	if timeout, isAdmitted := budget.Reserve(time.Millisecond); isAdmitted {
+		t.Fatalf("second Reserve admitted with timeout %v while the first held the whole balance", timeout)
+	}
+	budget.Settle(first, 2*time.Millisecond) // the read took 2 ms; 8 ms comes back
+	if got := budget.Available(); got != 8*time.Millisecond {
+		t.Fatalf("balance %v after settling, want 8ms", got)
+	}
+	if _, isAdmitted := budget.Reserve(time.Millisecond); isAdmitted {
+		t.Error("admitted with 8ms left, under the 10ms minimum timeout")
+	}
+}
+
 func TestBudgetRefusesWhileInDebt(t *testing.T) {
 	budget, _ := newTestBudget()
-	budget.ObservePrimary(time.Second)   // earns 10 ms
-	budget.Charge(30 * time.Millisecond) // a read that took longer than its balance
+	budget.ObservePrimary(time.Second) // earns 10 ms
+	timeout, _ := budget.Reserve(0)
+	budget.Settle(timeout, 30*time.Millisecond) // a read that overran its timeout
 	if got := budget.Available(); got != -20*time.Millisecond {
 		t.Fatalf("balance %v, want -20ms", got)
 	}
-	if budget.TryAcquire(0) {
+	if budget.Admits(0) {
 		t.Error("admitted a zero estimate while in debt")
 	}
 	budget.ObservePrimary(3 * time.Second) // earns 30 ms
-	if !budget.TryAcquire(10 * time.Millisecond) {
+	if !budget.Admits(10 * time.Millisecond) {
 		t.Errorf("refused 10ms with balance %v", budget.Available())
 	}
 }
 
-func TestBudgetTimeout(t *testing.T) {
+// Admits applies the minimum timeout, so a fast query waits until the
+// balance covers it instead of being taken out of line and refused.
+func TestBudgetAdmitsNeedsTheMinimumTimeout(t *testing.T) {
 	budget, _ := newTestBudget()
-	budget.ObservePrimary(100 * time.Second) // earns 1 s
+	budget.ObservePrimary(200 * time.Millisecond) // earns 2 ms
+	if budget.Admits(time.Millisecond) {
+		t.Error("admitted a 1 ms P0 with 2 ms, under the 10 ms minimum timeout")
+	}
+	budget.ObservePrimary(800 * time.Millisecond) // 10 ms in all
+	if !budget.Admits(time.Millisecond) {
+		t.Errorf("refused a 1 ms P0 with balance %v", budget.Available())
+	}
+}
+
+func TestBudgetTimeout(t *testing.T) {
 	for _, test := range []struct {
 		p0, want time.Duration
 	}{
@@ -88,22 +127,19 @@ func TestBudgetTimeout(t *testing.T) {
 		{300 * time.Millisecond, time.Second},          // capped at the balance
 		{0, 10 * time.Millisecond},                     // never 0, which Postgres reads as no timeout
 	} {
-		timeout, isAdmitted := budget.Timeout(test.p0)
+		budget, _ := newTestBudget()
+		budget.ObservePrimary(100 * time.Second) // earns 1 s
+		timeout, isAdmitted := budget.Reserve(test.p0)
 		if !isAdmitted || timeout != test.want {
-			t.Errorf("Timeout(%v) = %v, %v, want %v, true", test.p0, timeout, isAdmitted, test.want)
+			t.Errorf("Reserve(%v) = %v, %v, want %v, true", test.p0, timeout, isAdmitted, test.want)
 		}
-	}
-
-	budget.Charge(time.Second - 5*time.Millisecond) // 5 ms left, under the floor
-	if timeout, isAdmitted := budget.Timeout(time.Millisecond); isAdmitted {
-		t.Errorf("admitted with 5ms left, timeout %v", timeout)
 	}
 }
 
 func TestBudgetTimeoutCappedAtTheShadowTimeout(t *testing.T) {
 	budget, _ := newTestBudget()
 	budget.ObservePrimary(time.Hour) // earns 36 s
-	if timeout, _ := budget.Timeout(10 * time.Second); timeout != testBudgetConfig.MaxTimeout {
+	if timeout, _ := budget.Reserve(10 * time.Second); timeout != testBudgetConfig.MaxTimeout {
 		t.Errorf("timeout %v, want %v", timeout, testBudgetConfig.MaxTimeout)
 	}
 }
@@ -166,8 +202,8 @@ func TestBudgetTotals(t *testing.T) {
 	budget, _ := newTestBudget()
 	budget.ObservePrimary(2 * time.Second)
 	budget.ObservePrimary(time.Second)
-	budget.Charge(4 * time.Millisecond)
-	budget.Charge(-time.Millisecond)
+	budget.Settle(0, 4*time.Millisecond)
+	budget.Settle(0, -time.Millisecond)
 	client, rechecks := budget.Totals()
 	if client != 3*time.Second || rechecks != 4*time.Millisecond {
 		t.Errorf("totals %v and %v, want 3s and 4ms", client, rechecks)

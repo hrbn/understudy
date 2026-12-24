@@ -105,7 +105,9 @@ func analyzeStatement(tree *pg_query.Node, snapshot *catalog.Snapshot, path cata
 
 // resolveWriteTargets fills writeTargets for a statement whose only write
 // is to the tables it names: INSERT, UPDATE, DELETE, MERGE and TRUNCATE
-// without data-modifying CTEs, and COPY FROM. A target that isn't in the
+// without data-modifying CTEs, and COPY FROM. TRUNCATE ... CASCADE also
+// empties every table with a foreign key to one it names, which the
+// catalog doesn't list, so it counts as writing every table. A target that isn't in the
 // catalog's relations isn't published, so no shadowed read depends on it.
 // A target that is a view writes through to tables this doesn't follow.
 func (a *analyzer) resolveWriteTargets(tree *pg_query.Node, path catalog.SearchPath) {
@@ -121,6 +123,9 @@ func (a *analyzer) resolveWriteTargets(tree *pg_query.Node, path catalog.SearchP
 	case *pg_query.Node_MergeStmt:
 		targets, with = []*pg_query.RangeVar{node.MergeStmt.Relation}, node.MergeStmt.WithClause
 	case *pg_query.Node_TruncateStmt:
+		if node.TruncateStmt.Behavior == pg_query.DropBehavior_DROP_CASCADE {
+			return
+		}
 		for _, relation := range node.TruncateStmt.Relations {
 			targets = append(targets, relation.GetRangeVar())
 		}

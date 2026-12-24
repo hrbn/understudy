@@ -105,13 +105,57 @@ func parseSQL(sql string, isNonStandardStrings bool) parsedSQL {
 		// literal unmasked. Such statements keep no normalized text.
 		if !isNonStandardStrings {
 			if normalized, err := pg_query.Normalize(text); err == nil {
-				statement.normalized = normalized
+				statement.normalized = stripComments(normalized)
 			}
 		}
 		statement.effect = effectOf(raw.Stmt, text)
 		parsed.statements = append(parsed.statements, statement)
 	}
 	return parsed
+}
+
+// stripComments removes the comments Normalize keeps, which can hold
+// anything an application puts there (a user's email, a request id). A
+// comment between two tokens becomes one space, so they stay apart without
+// a double space. It returns "" when the text doesn't lex, so nothing
+// unmasked is kept.
+func stripComments(sql string) string {
+	scanned, err := pg_query.Scan(sql)
+	if err != nil {
+		return ""
+	}
+	var stripped []byte
+	copied, hasComment := 0, false
+	for _, token := range scanned.Tokens {
+		if token.Token != pg_query.Token_C_COMMENT && token.Token != pg_query.Token_SQL_COMMENT {
+			continue
+		}
+		start, end := int(token.Start), int(token.End)
+		if start < copied || end > len(sql) {
+			return ""
+		}
+		hasComment = true
+		stripped = append(stripped, sql[copied:start]...)
+		isAfterSpace := len(stripped) == 0 || isBlank(stripped[len(stripped)-1])
+		switch {
+		case isAfterSpace:
+			for end < len(sql) && (sql[end] == ' ' || sql[end] == '\t') {
+				end++
+			}
+		case end < len(sql) && !isBlank(sql[end]):
+			stripped = append(stripped, ' ')
+		}
+		copied = end
+	}
+	if !hasComment {
+		return sql
+	}
+	stripped = append(stripped, sql[copied:]...)
+	return strings.TrimSpace(string(stripped))
+}
+
+func isBlank(character byte) bool {
+	return character == ' ' || character == '\t' || character == '\n' || character == '\r'
 }
 
 // statementText cuts one statement out of a multi-statement text. A
