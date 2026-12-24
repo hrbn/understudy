@@ -69,17 +69,18 @@ type Config struct {
 	} `yaml:"shadow"`
 
 	Recheck struct {
-		LockTimeout       Duration `yaml:"lock_timeout"`
-		Pool              int      `yaml:"pool"`
-		BudgetFraction    float64  `yaml:"budget_fraction"`
-		BudgetWindow      Duration `yaml:"budget_window"`
-		MaxRounds         int      `yaml:"max_rounds"`
-		ConfirmDelay      Duration `yaml:"confirm_delay"`
-		TimeoutFactor     int      `yaml:"timeout_factor"`
-		MinTimeout        Duration `yaml:"min_timeout"`
-		CandidateMaxWait  Duration `yaml:"candidate_max_wait"`
-		MaxCandidateBytes ByteSize `yaml:"max_candidate_bytes"`
-		ChurnLimit        int      `yaml:"churn_limit"`
+		LockTimeout        Duration `yaml:"lock_timeout"`
+		Pool               int      `yaml:"pool"`
+		BudgetFraction     float64  `yaml:"budget_fraction"`
+		BudgetWindow       Duration `yaml:"budget_window"`
+		MaxRounds          int      `yaml:"max_rounds"`
+		ConfirmDelay       Duration `yaml:"confirm_delay"`
+		SecondConfirmDelay Duration `yaml:"second_confirm_delay"`
+		TimeoutFactor      int      `yaml:"timeout_factor"`
+		MinTimeout         Duration `yaml:"min_timeout"`
+		CandidateMaxWait   Duration `yaml:"candidate_max_wait"`
+		MaxCandidateBytes  ByteSize `yaml:"max_candidate_bytes"`
+		ChurnLimit         int      `yaml:"churn_limit"`
 	} `yaml:"recheck"`
 
 	Compare struct {
@@ -327,6 +328,9 @@ func (c Config) Validate() error {
 	}
 	if c.Recheck.BudgetFraction <= 0 || c.Recheck.BudgetFraction > 1 {
 		problems = append(problems, "recheck.budget_fraction must be above 0 and at most 1")
+	}
+	if c.Recheck.SecondConfirmDelay < 0 {
+		problems = append(problems, "recheck.second_confirm_delay must not be negative")
 	}
 	if c.Run.Duration < 0 {
 		problems = append(problems, "run.duration must not be negative")

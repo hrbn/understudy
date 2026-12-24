@@ -69,6 +69,10 @@ type Round struct {
 	// ConfirmDelay is the wait before the confirming reread
 	// (recheck.confirm_delay).
 	ConfirmDelay time.Duration
+	// SecondConfirmDelay is the wait before a second confirming reread,
+	// after the first one also equals P0 (recheck.second_confirm_delay).
+	// Zero turns the second reread off.
+	SecondConfirmDelay time.Duration
 }
 
 // Run rechecks one candidate. For each round, with first primary result P0
@@ -78,8 +82,10 @@ type Round struct {
 //   - S equals P2: not reproduced; the shadow agrees with a later primary
 //     state, which is what lag looks like.
 //   - S differs and P2 equals P0: after ConfirmDelay the primary is read
-//     again. If that read also equals P0, the mismatch is confirmed; if it
-//     equals S, not reproduced; otherwise it takes P2's place below.
+//     again, and after SecondConfirmDelay once more. If every reread also
+//     equals P0, the mismatch is confirmed. A reread that equals S ends it
+//     as not reproduced, and one that differs from both takes P2's place
+//     below.
 //   - P2 differs from both: the data is changing. P2 becomes the new P0, a new
 //     stamp is taken, S′ runs after the shadow has applied past it, and the
 //     next round starts.
@@ -120,25 +126,9 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate, reserved tim
 			return r.end(resolution, outcome.NotReproduced, "")
 		}
 		if compare.Equal(confirming, primaryResult, compare.AllowNone) {
-			// A commit is flushed, and can be applied on the shadow, before
-			// the primary makes it visible to new snapshots. A confirming
-			// read in that gap still sees P0's state. Reading again after
-			// ConfirmDelay sees the commit unless the committing backend
-			// was held up for longer.
-			if !r.wait(ctx, r.ConfirmDelay) {
-				return r.end(resolution, outcome.Unresolved, "stopped before the confirming reread")
-			}
-			reread, ended, hasEnded := r.readPrimary(ctx, &resolution, candidate.Query, primaryResult.Duration, nil, "confirming reread")
+			reread, ended, hasEnded := r.reread(ctx, &resolution, candidate.Query, primaryResult, shadowResult)
 			if hasEnded {
 				return ended
-			}
-			if compare.Equal(reread, primaryResult, compare.AllowNone) {
-				resolution.Class = ConfirmedClass(reread, shadowResult)
-				resolution.Example = &model.Example{Primary: reread, Shadow: shadowResult}
-				return resolution
-			}
-			if compare.Equal(reread, shadowResult, r.Allowed) {
-				return r.end(resolution, outcome.NotReproduced, "the primary's reread matched the shadow")
 			}
 			confirming = reread
 		}
@@ -164,6 +154,50 @@ func (r *Round) Run(ctx context.Context, candidate model.Candidate, reserved tim
 	}
 	resolution.IsDataStillChanging = true
 	return r.end(resolution, outcome.Unresolved, "data kept changing")
+}
+
+// reread reads the primary again after each confirm delay, once P2 has
+// equalled P0. A commit is flushed, and can be applied on the shadow,
+// before the primary makes it visible to new snapshots, so a confirming
+// read in that gap still sees P0's state. A reread sees the commit unless
+// the committing backend was held up for longer than its delay; the second
+// one covers a primary starved for CPU. When every reread equals P0, the
+// mismatch is confirmed and hasEnded is true. When one equals the shadow,
+// it isn't reproduced. Otherwise result is the reread that differs from
+// both, for the next round.
+func (r *Round) reread(ctx context.Context, resolution *Resolution, query model.Query, primaryResult, shadowResult model.Result,
+) (result model.Result, ended Resolution, hasEnded bool) {
+	rereads := []confirmingReread{{r.ConfirmDelay, "confirming reread"}}
+	if r.SecondConfirmDelay > 0 {
+		rereads = append(rereads, confirmingReread{r.SecondConfirmDelay, "second confirming reread"})
+	}
+	var reread model.Result
+	for _, step := range rereads {
+		if !r.wait(ctx, step.delay) {
+			return model.Result{}, r.end(*resolution, outcome.Unresolved, "stopped before the "+step.purpose), true
+		}
+		reread, ended, hasEnded = r.readPrimary(ctx, resolution, query, primaryResult.Duration, nil, step.purpose)
+		if hasEnded {
+			return model.Result{}, ended, true
+		}
+		if compare.Equal(reread, shadowResult, r.Allowed) {
+			return model.Result{}, r.end(*resolution, outcome.NotReproduced, "the primary's "+step.purpose+" matched the shadow"), true
+		}
+		if !compare.Equal(reread, primaryResult, compare.AllowNone) {
+			return reread, Resolution{}, false
+		}
+	}
+	confirmed := *resolution
+	confirmed.Class = ConfirmedClass(reread, shadowResult)
+	confirmed.Example = &model.Example{Primary: reread, Shadow: shadowResult}
+	return model.Result{}, confirmed, true
+}
+
+// confirmingReread is one primary read before a confirmation: the wait
+// before it and the purpose its failure reasons name.
+type confirmingReread struct {
+	delay   time.Duration
+	purpose string
 }
 
 // readPrimary runs one budgeted primary read. When reserved points to a

@@ -39,6 +39,7 @@ import (
 //	UNDERSTUDY_M0_SAMPLE_INTERVAL  wal.sample_interval for the stamps (default 100ms)
 //	UNDERSTUDY_M0_POLL_INTERVAL    gate.progress_poll_interval (default 50ms)
 //	UNDERSTUDY_M0_CONFIRM_DELAY    recheck.confirm_delay (default 100ms)
+//	UNDERSTUDY_M0_SECOND_CONFIRM_DELAY recheck.second_confirm_delay (default 1s)
 const (
 	hotRows   = 2000   // ledger ids 1..hotRows are written by the writer
 	coldFirst = 100001 // ledger ids from here on are never written
@@ -184,15 +185,16 @@ func (c *chargeRecorder) total(kind string) time.Duration {
 }
 
 type harness struct {
-	t               *testing.T
-	cluster         *pgtest.Cluster
-	sampler         *wal.Sampler
-	samplerCharges  *chargeRecorder
-	watcherBySource map[string]*ProgressWatcher
-	probes          *probeLog
-	isProbePaused   atomic.Bool
-	scenarioLength  time.Duration
-	confirmDelay    time.Duration
+	t                  *testing.T
+	cluster            *pgtest.Cluster
+	sampler            *wal.Sampler
+	samplerCharges     *chargeRecorder
+	watcherBySource    map[string]*ProgressWatcher
+	probes             *probeLog
+	isProbePaused      atomic.Bool
+	scenarioLength     time.Duration
+	confirmDelay       time.Duration
+	secondConfirmDelay time.Duration
 }
 
 // durationSetting reads a positive duration from the environment.
@@ -235,13 +237,14 @@ func TestRecheckHarness(t *testing.T) {
 	defer cancel()
 
 	h := &harness{
-		t:               t,
-		cluster:         cluster,
-		samplerCharges:  &chargeRecorder{byKind: map[string]time.Duration{}},
-		watcherBySource: map[string]*ProgressWatcher{},
-		confirmDelay:    durationSetting(t, "UNDERSTUDY_M0_CONFIRM_DELAY", 100*time.Millisecond),
-		probes:          &probeLog{},
-		scenarioLength:  scenarioLength(t),
+		t:                  t,
+		cluster:            cluster,
+		samplerCharges:     &chargeRecorder{byKind: map[string]time.Duration{}},
+		watcherBySource:    map[string]*ProgressWatcher{},
+		confirmDelay:       durationSetting(t, "UNDERSTUDY_M0_CONFIRM_DELAY", 100*time.Millisecond),
+		secondConfirmDelay: durationSetting(t, "UNDERSTUDY_M0_SECOND_CONFIRM_DELAY", time.Second),
+		probes:             &probeLog{},
+		scenarioLength:     scenarioLength(t),
 	}
 	h.sampler = wal.NewSampler(
 		&InsertPositionReader{Connection: pgtest.Connect(t, cluster.PrimaryDSN(t, pgtest.RoleCatalog))},
@@ -513,7 +516,7 @@ func plantedFailures(result *tally) []string {
 }
 
 func isQueryFailureReason(reason string) bool {
-	for _, prefix := range []string{"primary recheck failed", "primary confirming reread failed", "shadow recheck failed", "stamp failed"} {
+	for _, prefix := range []string{"primary recheck failed", "primary confirming reread failed", "primary second confirming reread failed", "shadow recheck failed", "stamp failed"} {
 		if strings.HasPrefix(reason, prefix) {
 			return true
 		}
@@ -665,7 +668,7 @@ func (h *harness) read(ctx, stopCtx context.Context, scenario scenario, watcher 
 		Budget:       budget,
 		Clock:        model.RealClock{},
 		MaxRounds:    maxRounds,
-		ConfirmDelay: h.confirmDelay,
+		ConfirmDelay: h.confirmDelay, SecondConfirmDelay: h.secondConfirmDelay,
 	}
 	random := rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 	for stopCtx.Err() == nil {
@@ -980,6 +983,7 @@ func TestPlantedFailuresAcceptQueryFailures(t *testing.T) {
 	}{
 		{"primary recheck failed with 57014", true},
 		{"primary confirming reread failed with 57014", true},
+		{"primary second confirming reread failed with 57014", true},
 		{"shadow recheck failed with 57014", true},
 		{"stamp failed: context deadline exceeded", true},
 		{"data kept changing", false},
