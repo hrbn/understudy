@@ -69,11 +69,27 @@ type CountedOutcome struct {
 	Reason  outcome.Reason
 }
 
-// RecordingOutcomes counts Seen calls and keeps Outcome calls.
+// RecordedClass is one OutcomeSink.Class call.
+type RecordedClass struct {
+	Shape     string
+	Class     outcome.Class
+	HasSample bool
+}
+
+// RecordingOutcomes counts Seen calls and keeps Outcome and Class calls.
 type RecordingOutcomes struct {
-	mu       sync.Mutex
-	seen     int
-	outcomes []CountedOutcome
+	mu         sync.Mutex
+	seen       int
+	outcomes   []CountedOutcome
+	classes    []RecordedClass
+	sqlByShape map[string]string
+	latencies  []ObservedLatency
+}
+
+// ObservedLatency is one ObserveLatency call.
+type ObservedLatency struct {
+	Primary time.Duration
+	Shadow  time.Duration
 }
 
 // Seen counts a statement.
@@ -90,8 +106,52 @@ func (s *RecordingOutcomes) Outcome(shape string, kind outcome.Kind, result outc
 	s.outcomes = append(s.outcomes, CountedOutcome{Shape: shape, Kind: kind, Outcome: result, Reason: reason})
 }
 
-// Class is unused by the session.
-func (s *RecordingOutcomes) Class(string, outcome.Class, *model.Example) {}
+// Class keeps the call.
+func (s *RecordingOutcomes) Class(shape string, class outcome.Class, example *model.Example) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.classes = append(s.classes, RecordedClass{Shape: shape, Class: class, HasSample: example != nil})
+}
+
+// Classes returns the Class calls.
+func (s *RecordingOutcomes) Classes() []RecordedClass {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]RecordedClass(nil), s.classes...)
+}
+
+// DescribeShape keeps the first SQL given for each shape.
+func (s *RecordingOutcomes) DescribeShape(shape, sql string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sqlByShape == nil {
+		s.sqlByShape = map[string]string{}
+	}
+	if _, found := s.sqlByShape[shape]; !found {
+		s.sqlByShape[shape] = sql
+	}
+}
+
+// ShapeSQL returns the SQL DescribeShape kept for shape.
+func (s *RecordingOutcomes) ShapeSQL(shape string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sqlByShape[shape]
+}
+
+// ObserveLatency keeps the call.
+func (s *RecordingOutcomes) ObserveLatency(primary, shadow time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.latencies = append(s.latencies, ObservedLatency{Primary: primary, Shadow: shadow})
+}
+
+// Latencies returns the ObserveLatency calls in order.
+func (s *RecordingOutcomes) Latencies() []ObservedLatency {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]ObservedLatency(nil), s.latencies...)
+}
 
 // SeenCount returns the number of Seen calls.
 func (s *RecordingOutcomes) SeenCount() int {

@@ -38,7 +38,8 @@ const (
 	// Subscription is the subscription on the shadow, and its slot's name.
 	Subscription = "understudy_sub"
 
-	superuser     = "postgres"
+	// Superuser is the role clients connect as through the proxy.
+	Superuser     = "postgres"
 	postgresPort  = "5432/tcp"
 	certDirectory = "/understudy"
 )
@@ -62,6 +63,11 @@ type Options struct {
 	// shadow file defaults to the primary file.
 	PrimarySchema string
 	ShadowSchema  string
+	// PrimarySeed is a SQL file run on the primary after the schemas and
+	// before replication starts, so the initial table sync copies its rows.
+	// SeedVariables are passed to psql as -v name=value.
+	PrimarySeed   string
+	SeedVariables map[string]string
 	// PrimaryHostnames are added to the primary certificate's names, next to
 	// localhost, 127.0.0.1 and primary.
 	PrimaryHostnames []string
@@ -232,6 +238,13 @@ func Start(t testing.TB, options Options) *Cluster {
 	if primarySchema != "" {
 		cluster.LoadSchema(t, primarySchema, shadowSchema)
 	}
+	if options.PrimarySeed != "" {
+		var variables []string
+		for name, value := range options.SeedVariables {
+			variables = append(variables, "-v", name+"="+value)
+		}
+		cluster.RunPSQLFile(t, ctx, cluster.Primary, options.PrimarySeed, variables...)
+	}
 	cluster.startReplication(t, ctx)
 	return cluster
 }
@@ -290,7 +303,7 @@ func (c *Cluster) runPSQLFile(t testing.TB, ctx context.Context, container *test
 	if err := container.CopyToContainer(ctx, content, target, 0o644); err != nil {
 		t.Fatalf("copy %s: %v", file, err)
 	}
-	command := append([]string{"psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", superuser, "-d", Database, "-f", target}, extra...)
+	command := append([]string{"psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", Superuser, "-d", Database, "-f", target}, extra...)
 	exitCode, output, err := container.Exec(ctx, command, tcexec.Multiplexed(), tcexec.WithUser("postgres"), tcexec.WithEnv(env))
 	if err != nil {
 		t.Fatalf("psql %s: %v", file, err)
@@ -393,7 +406,7 @@ func (c *Cluster) ShadowDSN(t testing.TB, role string) string {
 
 func (c *Cluster) credentials(role string) (string, string) {
 	if role == "" {
-		return superuser, c.superuserPassword
+		return Superuser, c.superuserPassword
 	}
 	return role, c.passwordByRole[role]
 }

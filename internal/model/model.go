@@ -138,6 +138,11 @@ type StatementRecord struct {
 	// StatusBefore is the ReadyForQuery status before the statement: 'I',
 	// 'T' or 'E'.
 	StatusBefore byte
+	// IsLastInUnit is set on an extended-protocol statement followed
+	// directly by a ReadyForQuery with status I, so its unit ended with it.
+	// Several Executes before one Sync from idle are one implicit
+	// transaction, and all but the last have it unset.
+	IsLastInUnit bool
 	// RowLimit is the Execute row limit, 0 for none. IsPortalSuspended is
 	// set when this or an earlier Execute on the portal ended in
 	// PortalSuspended.

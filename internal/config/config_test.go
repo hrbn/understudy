@@ -94,6 +94,8 @@ func TestValidationFailures(t *testing.T) {
 		"loose key file mode":  {minimalYAML(keyFile(t, 0o644)), "must be 0600 or stricter"},
 		"zero duration":        {minimalYAML(keyFile(t, 0o600)) + "gate:\n  max_age: 0s\n", "gate.max_age must be positive"},
 		"negative run length":  {minimalYAML(keyFile(t, 0o600)) + "run:\n  duration: -1s\n", "run.duration must not be negative"},
+		"negative second confirm delay": {minimalYAML(keyFile(t, 0o600)) + "recheck:\n  second_confirm_delay: -1s\n",
+			"recheck.second_confirm_delay must not be negative"},
 		"overlapping settings": {minimalYAML(keyFile(t, 0o600)) + "settings:\n  ignore: [TimeZone]\n", "both settings.allowlist and settings.ignore"},
 		"unknown key":          {minimalYAML(keyFile(t, 0o600)) + "gate:\n  max_jobs: 10\n", "max_jobs"},
 		"bad byte size":        {minimalYAML(keyFile(t, 0o600)) + "gate:\n  max_bytes: 64MB\n", "invalid byte size"},
@@ -109,6 +111,17 @@ func TestValidationFailures(t *testing.T) {
 				t.Fatalf("error = %v, want it to mention %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestZeroSecondConfirmDelayAllowed(t *testing.T) {
+	cfg, err := Parse([]byte(minimalYAML(keyFile(t, 0o600))+"recheck:\n  second_confirm_delay: 0s\n"),
+		environment(map[string]string{"UNDERSTUDY_RECHECK_DSN": "dsn"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Recheck.SecondConfirmDelay != 0 {
+		t.Fatalf("second_confirm_delay = %v, want 0", cfg.Recheck.SecondConfirmDelay)
 	}
 }
 

@@ -17,10 +17,10 @@ var Defaults = []Entry{
 
 	{"gate.max_bytes", "64MiB", "Bound on bytes held by shadow jobs in the gate and the ready queue."},
 	{"gate.max_age", "30s", "A job at the head of the gate older than this is dropped with lag_exceeded_gate_window."},
-	{"gate.progress_poll_interval", "50ms", "How often the progress source is polled while jobs wait."},
+	{"gate.progress_poll_interval", "10ms", "How often the progress source is polled while jobs wait. The subscription source runs on the shadow, so this costs the primary nothing."},
 	{"gate.poll_timeout", "1s", "Timeout for one progress poll; a longer poll counts as a breaker failure."},
 
-	{"wal.sample_interval", "100ms", "Shortest time between two WAL samples taken on demand."},
+	{"wal.sample_interval", "10ms", "Shortest time between two WAL samples taken on demand: at most 100 small queries a second on the primary at the default, fewer when jobs arrive more slowly. A longer interval stamps jobs later, so more first passes differ on changing data."},
 	{"wal.idle_sample_interval", "10s", "Time between WAL samples when no job is waiting."},
 
 	{"shadow.workers", "8", "Shadow worker connections."},
@@ -32,10 +32,13 @@ var Defaults = []Entry{
 	{"recheck.budget_fraction", "0.01", "Share of client primary time the proxy may spend on its own primary work."},
 	{"recheck.budget_window", "10s", "The budget holds at most this window's earnings."},
 	{"recheck.max_rounds", "3", "Recheck rounds before a candidate ends unresolved."},
+	{"recheck.confirm_delay", "100ms", "Wait before the second primary read that a confirmation needs. A commit can reach the shadow before the primary makes it visible; the second read sees it."},
+	{"recheck.second_confirm_delay", "1s", "Wait before a third primary read, after the second also matched P0, for a primary starved for CPU that makes a commit visible late. 0 turns it off."},
 	{"recheck.timeout_factor", "4", "A confirming read's timeout is this times the P0 duration."},
 	{"recheck.min_timeout", "10ms", "Floor for a confirming read's timeout."},
 	{"recheck.candidate_max_wait", "60s", "A waiting candidate older than this ends as unverified (budget)."},
 	{"recheck.max_candidate_bytes", "64MiB", "Bound on rows kept by waiting candidates."},
+	{"recheck.churn_limit", "5", "Rechecks of a shape that end unresolved because its data kept changing, in a row, before the shape stops being rechecked."},
 
 	{"compare.example_bytes", "1MiB", "Rows kept per side for a mismatch example."},
 	{"compare.canonical_max_value_bytes", "4KiB", "Values larger than this are hashed raw."},
@@ -56,12 +59,13 @@ var Defaults = []Entry{
 	{"classify.cache_entries", "10000", "Entries in each classification cache."},
 	{"classify.worker_channel", "4096", "Records each classifier worker's channel holds."},
 	{"classify.max_inflight_bytes", "64MiB", "Bound on bytes held in all classifier channels."},
+	{"classify.max_held_bytes", "16MiB", "Bound on bytes of reads held until their transaction ends, apart from the channels' bound."},
 	{"classify.denied_views", "[]", "Schema-qualified views whose statements are never shadowed."},
 	{"classify.allowed_functions", "[]", "STABLE non-SQL functions known to read only published tables."},
 
 	{"session.max_decoded_message", "1MiB", "Larger messages are copied through without being decoded."},
 	{"session.max_record_bytes", "64KiB", "Larger statement records are replaced by stubs."},
-	{"results.max_shapes", "10000", "Query shapes kept in the results store."},
+	{"results.max_shapes", "10000", "Query shapes kept in the results store, and shapes whose recheck history the scheduler keeps."},
 
 	{"settings.allowlist", "[search_path, TimeZone, DateStyle, IntervalStyle, extra_float_digits, bytea_output, standard_conforming_strings, client_encoding]", "Settings copied into shadow jobs."},
 	{"settings.ignore", "[application_name, client_min_messages, statement_timeout, lock_timeout, idle_in_transaction_session_timeout]", "Settings that never taint a session."},

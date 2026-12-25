@@ -5,7 +5,9 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/hrbn/understudy/internal/catalog"
@@ -22,9 +24,10 @@ type recordedClass struct {
 
 // classOutcomes records outcomes and classes.
 type classOutcomes struct {
-	mutex    sync.Mutex
-	outcomes []recordedOutcome
-	classes  []recordedClass
+	mutex     sync.Mutex
+	outcomes  []recordedOutcome
+	classes   []recordedClass
+	latencies [][2]time.Duration
 }
 
 type recordedOutcome struct {
@@ -34,6 +37,14 @@ type recordedOutcome struct {
 }
 
 func (o *classOutcomes) Seen() {}
+
+func (o *classOutcomes) DescribeShape(string, string) {}
+
+func (o *classOutcomes) ObserveLatency(primary, shadow time.Duration) {
+	o.mutex.Lock()
+	defer o.mutex.Unlock()
+	o.latencies = append(o.latencies, [2]time.Duration{primary, shadow})
+}
 
 func (o *classOutcomes) Outcome(shape string, _ outcome.Kind, result outcome.Outcome, reason outcome.Reason) {
 	o.mutex.Lock()
@@ -145,6 +156,27 @@ func TestDispatchFirstPass(t *testing.T) {
 		}
 		if got := testutil.ToFloat64(h.metrics.Comparisons.WithLabelValues("match")); got != 1 {
 			t.Errorf("comparisons{match} = %v", got)
+		}
+	})
+	t.Run("latency of a shadowed statement", func(t *testing.T) {
+		h := newDispatchHarness(nil)
+		primary := model.Result{Digest: digestOf(3, 7, 7), Duration: 2 * time.Millisecond}
+		h.dispatcher.Dispatch(jobWithP0(primary), model.Result{Digest: digestOf(3, 7, 7), Duration: 5 * time.Millisecond}, nil)
+		want := [2]time.Duration{2 * time.Millisecond, 5 * time.Millisecond}
+		if len(h.outcomes.latencies) != 1 || h.outcomes.latencies[0] != want {
+			t.Errorf("latencies = %v, want [%v]", h.outcomes.latencies, want)
+		}
+		for _, side := range []string{"primary", "shadow"} {
+			if got := testutil.CollectAndCount(h.metrics.StatementDuration.WithLabelValues(side).(prometheus.Histogram)); got != 1 {
+				t.Errorf("statement_duration_seconds{side=%s} has %d series, want 1", side, got)
+			}
+		}
+	})
+	t.Run("no latency for a failed shadow job", func(t *testing.T) {
+		h := newDispatchHarness(nil)
+		h.dispatcher.Dispatch(jobWithP0(model.Result{Digest: digestOf(3, 7, 7)}), model.Result{}, errors.New("connection reset"))
+		if len(h.outcomes.latencies) != 0 {
+			t.Errorf("latencies = %v, want none", h.outcomes.latencies)
 		}
 	})
 	t.Run("representation", func(t *testing.T) {

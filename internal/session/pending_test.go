@@ -2,6 +2,7 @@ package session
 
 import (
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
@@ -314,5 +315,64 @@ func TestQueueLimitSwitchesToPassThrough(t *testing.T) {
 	fixture.client(&pgproto3.Sync{})
 	if !fixture.observer.passThrough() {
 		t.Fatalf("a full queue didn't switch to pass-through")
+	}
+}
+
+// serverWork is how long the tests below let the primary work before it
+// replies; the fixture's clock otherwise moves 1 ms per observation.
+const serverWork = 50 * time.Millisecond
+
+func TestPrimaryDurationCountsTheWorkBeforeABufferedReply(t *testing.T) {
+	fixture := newObserverFixture(t).ready()
+	fixture.client(
+		&pgproto3.Parse{Query: "SELECT id FROM ledger WHERE id = $1", ParameterOIDs: []uint32{23}},
+		&pgproto3.Bind{Parameters: [][]byte{[]byte("5")}},
+		&pgproto3.Describe{ObjectType: 'P'},
+		&pgproto3.Execute{},
+		&pgproto3.Sync{},
+	)
+	fixture.clock = fixture.clock.Add(serverWork)
+	// Postgres sends everything at the Sync, so ParseComplete, BindComplete
+	// and RowDescription arrive with the row, after the work.
+	fixture.server(&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, rowDescription("id"), textRow("5"),
+		complete("SELECT 1"), readyFor('I'))
+
+	statements := fixture.statements()
+	if len(statements) != 1 {
+		t.Fatalf("%d statement records, want 1", len(statements))
+	}
+	if got := statements[0].PrimaryDuration; got < serverWork {
+		t.Errorf("primary duration %v, want at least the %v the server worked", got, serverWork)
+	}
+}
+
+func TestPipelinedStatementsShareTheServerTime(t *testing.T) {
+	fixture := newObserverFixture(t).ready()
+	fixture.client(
+		&pgproto3.Parse{Name: "by_id", Query: "SELECT id FROM ledger WHERE id = $1", ParameterOIDs: []uint32{23}},
+		&pgproto3.Bind{PreparedStatement: "by_id", Parameters: [][]byte{[]byte("1")}},
+		&pgproto3.Execute{},
+		&pgproto3.Bind{PreparedStatement: "by_id", Parameters: [][]byte{[]byte("2")}},
+		&pgproto3.Execute{},
+		&pgproto3.Sync{},
+	)
+	fixture.clock = fixture.clock.Add(serverWork)
+	fixture.server(&pgproto3.ParseComplete{},
+		&pgproto3.BindComplete{}, textRow("1"), complete("SELECT 1"),
+		&pgproto3.BindComplete{}, textRow("2"), complete("SELECT 1"),
+		readyFor('I'))
+
+	statements := fixture.statements()
+	if len(statements) != 2 {
+		t.Fatalf("%d statement records, want 2", len(statements))
+	}
+	first, second := statements[0].PrimaryDuration, statements[1].PrimaryDuration
+	if first < serverWork {
+		t.Errorf("first statement %v, want at least %v", first, serverWork)
+	}
+	// The second statement's start is the first's completion, so the batch's
+	// server time isn't counted twice.
+	if second >= serverWork {
+		t.Errorf("second statement %v: the batch's time was counted twice", second)
 	}
 }

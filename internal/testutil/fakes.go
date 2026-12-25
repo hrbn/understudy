@@ -81,7 +81,7 @@ func (s *CountingStamper) Stamp(_ context.Context, after time.Time) (model.LSN, 
 }
 
 // RecordingBudget is a Budget that admits a fixed number of rounds (all of
-// them when Rounds is negative) and records what it's charged. Timeout
+// them when Rounds is negative) and records what it's charged. Reserve
 // returns TimeoutFactor times the P0 duration, or MinTimeout when that's
 // shorter.
 type RecordingBudget struct {
@@ -90,22 +90,21 @@ type RecordingBudget struct {
 	TimeoutFactor int
 	MinTimeout    time.Duration
 	Charged       []time.Duration
-	acquired      int
+	// Overdrafts counts the rereads reserved with ReserveOverdraft.
+	Overdrafts int
+	acquired   int
 }
 
-// TryAcquire admits a round while Rounds is above zero, or always when it's -1.
-func (b *RecordingBudget) TryAcquire(time.Duration) bool {
+// Reserve admits a read while Rounds is above zero, or always when it's -1,
+// with TimeoutFactor times P0's duration as the timeout and MinTimeout as a
+// floor.
+func (b *RecordingBudget) Reserve(p0Duration time.Duration) (time.Duration, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.Rounds >= 0 && b.acquired >= b.Rounds {
-		return false
+		return 0, false
 	}
 	b.acquired++
-	return true
-}
-
-// Timeout scales P0's duration by TimeoutFactor, with MinTimeout as a floor.
-func (b *RecordingBudget) Timeout(p0Duration time.Duration) (time.Duration, bool) {
 	factor := b.TimeoutFactor
 	if factor == 0 {
 		factor = 4
@@ -113,8 +112,21 @@ func (b *RecordingBudget) Timeout(p0Duration time.Duration) (time.Duration, bool
 	return max(time.Duration(factor)*p0Duration, b.MinTimeout), true
 }
 
-// Charge records the primary time a round used.
-func (b *RecordingBudget) Charge(actual time.Duration) {
+// ReserveOverdraft always admits, with the timeout Reserve would give, and
+// counts the overdraft. It doesn't use up Rounds.
+func (b *RecordingBudget) ReserveOverdraft(p0Duration time.Duration) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.Overdrafts++
+	factor := b.TimeoutFactor
+	if factor == 0 {
+		factor = 4
+	}
+	return max(time.Duration(factor)*p0Duration, b.MinTimeout)
+}
+
+// Settle records the primary time a read used.
+func (b *RecordingBudget) Settle(_, actual time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.Charged = append(b.Charged, actual)

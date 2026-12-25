@@ -279,18 +279,21 @@ type AdmitAllBudget struct {
 	rounds  int
 }
 
-// TryAcquire always admits.
-func (b *AdmitAllBudget) TryAcquire(time.Duration) bool { return true }
-
-// Timeout is TimeoutFactor times P0's duration, between MinTimeout and
-// MaxTimeout.
-func (b *AdmitAllBudget) Timeout(p0Duration time.Duration) (time.Duration, bool) {
+// Reserve always admits, with TimeoutFactor times P0's duration as the
+// timeout, between MinTimeout and MaxTimeout.
+func (b *AdmitAllBudget) Reserve(p0Duration time.Duration) (time.Duration, bool) {
 	timeout := time.Duration(float64(p0Duration) * b.TimeoutFactor)
 	return min(max(timeout, b.MinTimeout), b.MaxTimeout), true
 }
 
-// Charge records the primary time a round used.
-func (b *AdmitAllBudget) Charge(actual time.Duration) {
+// ReserveOverdraft gives the timeout Reserve would.
+func (b *AdmitAllBudget) ReserveOverdraft(p0Duration time.Duration) time.Duration {
+	timeout, _ := b.Reserve(p0Duration)
+	return timeout
+}
+
+// Settle records the primary time a read used.
+func (b *AdmitAllBudget) Settle(_, actual time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.charged += actual

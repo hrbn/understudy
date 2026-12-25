@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: golangci/golangci-lint-action@v10
+      - uses: golangci/golangci-lint-action@v10.0.0
         with:
           # Built from source with the Go version in go.mod: the release
           # binaries are built with an older Go and refuse a newer module.
@@ -52,7 +52,28 @@ jobs:
         env:
           PG_PRIMARY_VERSION: ${{ matrix.versions.primary }}
           PG_SHADOW_VERSION: ${{ matrix.versions.shadow }}
-        run: make it
+          # Ten 256 MiB values at once make Postgres use about 7 GB, nearly
+          # all of a runner's memory. 64 MiB is still twice the proxy's
+          # 32 MiB growth limit. The 256 MiB check runs locally.
+          UNDERSTUDY_IT_LARGE_BYTES: "67108864"
+        # Prints load, memory, disk and the busiest processes every minute,
+        # for a runner that is lost before its log is complete. The 45m test
+        # limit is above the usual 30 to 40 minutes.
+        run: |
+          (
+            while true; do
+              echo "resources $(date -u +%H:%M:%S): $(uptime | sed 's/.*load/load/')"
+              free -m | sed 's/^/resources   /'
+              df -h / | tail -1 | sed 's/^/resources   disk /'
+              ps -eo pcpu,rss,comm --sort=-pcpu | head -6 | sed 's/^/resources   /'
+              sleep 60
+            done
+          ) &
+          monitor=$!
+          status=0
+          make it IT_TIMEOUT=45m || status=$?
+          kill "$monitor"
+          exit "$status"
 
   conformance:
     runs-on: ubuntu-24.04
@@ -61,5 +82,5 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Conformance (pgx, psql, pgbench through the proxy)
+      - name: Conformance (pgx, psycopg, psql, pgbench through the proxy)
         run: make conformance

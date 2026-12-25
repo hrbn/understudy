@@ -171,38 +171,47 @@ func (l *Listener) afterTLS(handshakeSource net.Conn, isDirect bool) (net.Conn, 
 	if isDirect && tlsConn.ConnectionState().NegotiatedProtocol != alpnProtocol {
 		// Postgres requires ALPN for direct TLS, so a client that can't
 		// name the protocol isn't mistaken for one that can.
-		return nil, nil, model.StartupInfo{}, false
+		return endTLS(tlsConn)
 	}
 	reader := wire.NewReader(tlsConn, tlsConn, l.MaxDecoded)
 	message, err := reader.ReadStartup()
 	if err != nil {
-		return nil, nil, model.StartupInfo{}, false
+		return endTLS(tlsConn)
 	}
 	body := message.Body()
 	code := binary.BigEndian.Uint32(body[:4])
 	switch code {
 	case cancelRequestCode:
 		l.cancel(body)
-		return nil, nil, model.StartupInfo{}, false
+		return endTLS(tlsConn)
 	case sslRequestCode, gssencRequestCode:
-		return nil, nil, model.StartupInfo{}, false
+		return endTLS(tlsConn)
 	}
 	request, refusal := parseStartup(body)
 	if refusal != nil {
 		_, _ = tlsConn.Write(EncodeFatal(refusal.Code, refusal.Message))
-		return nil, nil, model.StartupInfo{}, false
+		return endTLS(tlsConn)
 	}
 	if request.needsNegotiation() {
 		negotiation, err := encodeNegotiation(request.unrecognized)
 		if err != nil {
-			return nil, nil, model.StartupInfo{}, false
+			return endTLS(tlsConn)
 		}
 		if _, err := tlsConn.Write(negotiation); err != nil {
-			return nil, nil, model.StartupInfo{}, false
+			return endTLS(tlsConn)
 		}
 	}
 	request.info.IsDirectTLS = isDirect
 	return tlsConn, reader, request.info, true
+}
+
+// endTLS ends a TLS connection that won't become a session with
+// close_notify, as Postgres does. libpq 17 sends cancel requests over TLS,
+// and with OpenSSL 3 it reports a cancel as failed when the server closes
+// the connection without close_notify.
+func endTLS(tlsConn *tls.Conn) (net.Conn, *wire.Reader, model.StartupInfo, bool) {
+	_ = tlsConn.Close()
+	return nil, nil, model.StartupInfo{}, false
 }
 
 func (l *Listener) cancel(body []byte) {

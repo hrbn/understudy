@@ -65,8 +65,9 @@ type parsedStatement struct {
 	text        string
 	tree        *pg_query.Node
 	fingerprint string
-	// normalized is the statement with literals masked, for logs; empty if
-	// normalization failed.
+	// normalized is the statement with literals masked, for logs and the
+	// report; empty if normalization failed or the session has
+	// standard_conforming_strings off.
 	normalized string
 	effect     statementEffect
 }
@@ -99,13 +100,90 @@ func parseSQL(sql string, isNonStandardStrings bool) parsedSQL {
 		if fingerprint, err := pg_query.Fingerprint(text, options, pg_query.FingerprintDefault); err == nil {
 			statement.fingerprint = fingerprint
 		}
-		if normalized, err := pg_query.Normalize(text); err == nil {
-			statement.normalized = normalized
+		// Normalize always lexes with standard_conforming_strings on, so for
+		// a session with it off it could leave part of a backslash-escaped
+		// literal unmasked. Such statements keep no normalized text.
+		if !isNonStandardStrings {
+			if normalized, err := pg_query.Normalize(text); err == nil {
+				statement.normalized = maskedText(normalized, keepsStructuralIntegers(raw.Stmt))
+			}
 		}
 		statement.effect = effectOf(raw.Stmt, text)
 		parsed.statements = append(parsed.statements, statement)
 	}
 	return parsed
+}
+
+// maskedText returns normalized SQL fit for the report, or "" when it
+// can't be trusted. Normalize replaces the constants in expressions, but it
+// keeps comments, which can hold anything an application puts there (a
+// user's email, a request id), and it leaves the literals of some
+// statements alone: COMMENT ON ... IS 'text', COPY ... FROM 'path', a
+// column DEFAULT, the body of PREPARE. Comments are removed; a comment
+// between two tokens becomes one space, so they stay apart without a double
+// space. Text that still holds a string, bit-string or float literal is
+// refused. Integer literals are kept only when isIntegerStructural, for the
+// type modifiers (numeric(18,2)) and ORDER BY and GROUP BY positions that
+// Normalize leaves in place; elsewhere they're refused too. Text that
+// doesn't lex is refused.
+func maskedText(normalized string, isIntegerStructural bool) string {
+	scanned, err := pg_query.Scan(normalized)
+	if err != nil {
+		return ""
+	}
+	var stripped []byte
+	copied, hasComment := 0, false
+	for _, token := range scanned.Tokens {
+		switch token.Token {
+		case pg_query.Token_SCONST, pg_query.Token_USCONST, pg_query.Token_BCONST, pg_query.Token_XCONST, pg_query.Token_FCONST:
+			return ""
+		case pg_query.Token_ICONST:
+			if !isIntegerStructural {
+				return ""
+			}
+			continue
+		case pg_query.Token_C_COMMENT, pg_query.Token_SQL_COMMENT:
+		default:
+			continue
+		}
+		start, end := int(token.Start), int(token.End)
+		if start < copied || end > len(normalized) {
+			return ""
+		}
+		hasComment = true
+		stripped = append(stripped, normalized[copied:start]...)
+		isAfterSpace := len(stripped) == 0 || isBlank(stripped[len(stripped)-1])
+		switch {
+		case isAfterSpace:
+			for end < len(normalized) && (normalized[end] == ' ' || normalized[end] == '\t') {
+				end++
+			}
+		case end < len(normalized) && !isBlank(normalized[end]):
+			stripped = append(stripped, ' ')
+		}
+		copied = end
+	}
+	if !hasComment {
+		return normalized
+	}
+	stripped = append(stripped, normalized[copied:]...)
+	return strings.TrimSpace(string(stripped))
+}
+
+// keepsStructuralIntegers reports whether the integers Normalize leaves in
+// a statement can only be type modifiers and ORDER BY or GROUP BY
+// positions: true for SELECT, INSERT, UPDATE, DELETE and MERGE.
+func keepsStructuralIntegers(tree *pg_query.Node) bool {
+	switch tree.GetNode().(type) {
+	case *pg_query.Node_SelectStmt, *pg_query.Node_InsertStmt, *pg_query.Node_UpdateStmt,
+		*pg_query.Node_DeleteStmt, *pg_query.Node_MergeStmt:
+		return true
+	}
+	return false
+}
+
+func isBlank(character byte) bool {
+	return character == ' ' || character == '\t' || character == '\n' || character == '\r'
 }
 
 // statementText cuts one statement out of a multi-statement text. A

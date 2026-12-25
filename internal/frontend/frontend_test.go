@@ -375,6 +375,69 @@ func TestCancelReachesPrimaryWithItsSecret(t *testing.T) {
 	}
 }
 
+// libpq 17 sends cancels over TLS and, with OpenSSL 3, reports the cancel
+// as failed ("unexpected eof while reading") unless the server ends the TLS
+// session with close_notify, as Postgres does. Go's client accepts a bare
+// TCP close too, so the test reads the records under TLS 1.2, where an
+// alert's record type is visible, and requires the last one to be an alert.
+func TestCancelOverTLSEndsWithCloseNotify(t *testing.T) {
+	fixture := startFrontend(t)
+	proxySecret, err := fixture.cancels.Issue(4242, []byte{9, 8, 7, 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &recordingConn{Conn: fixture.dial(t)}
+	if _, err := recorder.Write(untyped(8, sslRequestCode)); err != nil {
+		t.Fatal(err)
+	}
+	if answer := make([]byte, 1); func() error { _, err := io.ReadFull(recorder, answer); return err }() != nil || answer[0] != 'S' {
+		t.Fatalf("SSLRequest answer %q", answer)
+	}
+	recorder.received = nil
+	config := fixture.clientTLS.Clone()
+	config.MaxVersion = tls.VersionTLS12
+	tlsConn := tls.Client(recorder, config)
+	if err := tlsConn.HandshakeContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tlsConn.Write(cancelBytes(4242, proxySecret)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(tlsConn); err != nil {
+		t.Fatalf("reading to the end: %v", err)
+	}
+	const alertRecord = 21
+	if types := tlsRecordTypes(recorder.received); len(types) == 0 || types[len(types)-1] != alertRecord {
+		t.Fatalf("record types from the proxy %v; want the last to be an alert (close_notify)", types)
+	}
+}
+
+// recordingConn keeps every byte it reads.
+type recordingConn struct {
+	net.Conn
+	received []byte
+}
+
+func (c *recordingConn) Read(target []byte) (int, error) {
+	count, err := c.Conn.Read(target)
+	c.received = append(c.received, target[:count]...)
+	return count, err
+}
+
+// tlsRecordTypes lists the content type of each whole TLS record in stream.
+func tlsRecordTypes(stream []byte) []byte {
+	var types []byte
+	for len(stream) >= 5 {
+		length := int(binary.BigEndian.Uint16(stream[3:5]))
+		if len(stream) < 5+length {
+			break
+		}
+		types = append(types, stream[0])
+		stream = stream[5+length:]
+	}
+	return types
+}
+
 func TestCancelWithUnknownKeyIsDropped(t *testing.T) {
 	fixture := startFrontend(t)
 	if _, err := fixture.cancels.Issue(4242, []byte{1, 2, 3, 4}); err != nil {

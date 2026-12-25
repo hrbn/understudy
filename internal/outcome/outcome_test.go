@@ -38,8 +38,8 @@ func TestClassesUniqueAndRoundTrip(t *testing.T) {
 		seen[text] = true
 		roundTrip(t, class)
 	}
-	if !Unresolved.Unverified() || !UnverifiedBudget.Unverified() {
-		t.Error("unresolved and unverified_budget must count toward the unverified fraction")
+	if !Unresolved.Unverified() || !UnverifiedBudget.Unverified() || !UnverifiedChurning.Unverified() {
+		t.Error("unresolved, unverified_budget and unverified_churning must count toward the unverified fraction")
 	}
 	if UnverifiedShapeFailing.Unverified() {
 		t.Error("unverified_shape_failing must not count toward the unverified fraction")

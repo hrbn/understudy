@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"sync"
@@ -22,10 +23,12 @@ import (
 	"github.com/hrbn/understudy/internal/compare"
 	"github.com/hrbn/understudy/internal/config"
 	"github.com/hrbn/understudy/internal/frontend"
+	"github.com/hrbn/understudy/internal/jobconn"
 	"github.com/hrbn/understudy/internal/lifecycle"
 	"github.com/hrbn/understudy/internal/model"
 	"github.com/hrbn/understudy/internal/outcome"
 	"github.com/hrbn/understudy/internal/preflight"
+	"github.com/hrbn/understudy/internal/recheck"
 	"github.com/hrbn/understudy/internal/results"
 	"github.com/hrbn/understudy/internal/session"
 	"github.com/hrbn/understudy/internal/shadow"
@@ -48,8 +51,16 @@ func run(args []string, logOutput io.Writer) int {
 	flags.SetOutput(logOutput)
 	configPath := flags.String("config", "understudy.yaml", "path to the YAML config file")
 	logLevel := flags.String("log-level", "info", "debug, info, warn or error")
+	healthcheckURL := flags.String("healthcheck", "", "GET this URL, exit 0 on HTTP 200 and 1 otherwise, then stop (for container healthchecks)")
+	markdownSource := flags.String("markdown", "", "render this JSON report's Markdown next to it (FILE.json to FILE.md), then stop")
 	if err := flags.Parse(args); err != nil {
 		return lifecycle.ExitStartupFailure
+	}
+	if *healthcheckURL != "" {
+		return checkHealth(*healthcheckURL, logOutput)
+	}
+	if *markdownSource != "" {
+		return renderMarkdownFile(*markdownSource, logOutput)
 	}
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
@@ -79,6 +90,7 @@ func run(args []string, logOutput io.Writer) int {
 type proxy struct {
 	metrics        *telemetry.Metrics
 	results        *results.Store
+	report         *runReport
 	registry       *lifecycle.Registry
 	listener       *frontend.Listener
 	admin          *telemetry.Admin
@@ -101,6 +113,9 @@ type shadowPath struct {
 	admission      *shadow.Admission
 	gate           *shadow.Gate
 	pool           *shadow.Pool
+	budget         *recheck.TimeBudget
+	scheduler      *recheck.Scheduler
+	recheckPool    *recheck.Pool
 	preflight      *preflight.Preflight
 	catalogRefresh time.Duration
 
@@ -129,7 +144,19 @@ func assemble(cfg config.Config, logger *slog.Logger) (*proxy, error) {
 	registry := lifecycle.NewRegistry()
 	maxDecoded := int(cfg.Session.MaxDecodedMessage)
 
-	path, err := assembleShadowPath(cfg, store, clock, logger, metrics)
+	budget := recheck.NewTimeBudget(recheck.BudgetConfig{
+		Fraction: cfg.Recheck.BudgetFraction, Window: cfg.Recheck.BudgetWindow.Std(),
+		TimeoutFactor: cfg.Recheck.TimeoutFactor, MinTimeout: cfg.Recheck.MinTimeout.Std(),
+		MaxTimeout: cfg.Shadow.StatementTimeout.Std(),
+	}, clock, recheck.BudgetMetrics{
+		Earned: metrics.BudgetSeconds.WithLabelValues("available"), Used: metrics.BudgetSeconds.WithLabelValues("used"),
+	})
+	overhead := telemetry.NewOverhead(metrics)
+	path, err := assembleShadowPath(cfg, store, budget, overhead, clock, logger, metrics)
+	if err != nil {
+		return nil, err
+	}
+	reporter, err := newRunReport(cfg, store, budget, overhead, path.primaryLoader, path.shadowLoader, clock, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +166,7 @@ func assemble(cfg config.Config, logger *slog.Logger) (*proxy, error) {
 		Cancels:                cancels,
 		Records:                path.classifier,
 		Outcomes:               store,
-		PrimaryTime:            primaryTimeDiscarder{},
+		PrimaryTime:            budget,
 		Registry:               registry,
 		Metrics:                metrics,
 		Logger:                 logger,
@@ -151,6 +178,7 @@ func assemble(cfg config.Config, logger *slog.Logger) (*proxy, error) {
 	return &proxy{
 		metrics:  metrics,
 		results:  store,
+		report:   reporter,
 		registry: registry,
 		listener: &frontend.Listener{
 			TLS: serverTLS, Handler: server, Cancels: cancels, MaxDecoded: maxDecoded, Logger: logger,
@@ -163,10 +191,9 @@ func assemble(cfg config.Config, logger *slog.Logger) (*proxy, error) {
 	}, nil
 }
 
-func assembleShadowPath(cfg config.Config, store *results.Store, clock model.Clock, logger *slog.Logger,
-	metrics *telemetry.Metrics,
+func assembleShadowPath(cfg config.Config, store *results.Store, budget *recheck.TimeBudget, overhead *telemetry.Overhead,
+	clock model.Clock, logger *slog.Logger, metrics *telemetry.Metrics,
 ) (*shadowPath, error) {
-	charger := telemetry.UsageCharger{Metrics: metrics}
 	primaryCatalog := sqlconn.New(cfg.Roles.CatalogDSN)
 	samplerConnection := sqlconn.New(cfg.Roles.CatalogDSN)
 	shadowCatalog := sqlconn.New(cfg.Roles.ShadowCatalogDSN)
@@ -174,6 +201,7 @@ func assembleShadowPath(cfg config.Config, store *results.Store, clock model.Clo
 	path := &shadowPath{
 		connections:    []*sqlconn.Conn{primaryCatalog, samplerConnection, shadowCatalog, progressConnection},
 		catalogRefresh: cfg.Catalog.Refresh.Std(),
+		budget:         budget,
 	}
 
 	// Admission is built first: the gate, the shadow catalog and preflight
@@ -186,7 +214,7 @@ func assembleShadowPath(cfg config.Config, store *results.Store, clock model.Clo
 	path.primaryLoader = catalog.NewLoader(primaryCatalog, catalog.LoaderConfig{
 		Scope: catalog.FullScope, Side: "primary", Publication: cfg.Replication.Publication,
 		Refresh: cfg.Catalog.Refresh.Std(), QueryTimeout: cfg.Catalog.QueryTimeout.Std(), Settings: cfg.Settings.Allowlist,
-	}, clock, charger, nil, logger)
+	}, clock, overhead, nil, logger)
 	path.shadowLoader = catalog.NewLoader(shadowCatalog, catalog.LoaderConfig{
 		Scope: catalog.TypesScope, Side: "shadow",
 		Refresh: cfg.Catalog.Refresh.Std(), QueryTimeout: cfg.Catalog.QueryTimeout.Std(),
@@ -194,17 +222,20 @@ func assembleShadowPath(cfg config.Config, store *results.Store, clock model.Clo
 
 	path.classifier = classify.New(classify.Config{
 		Workers: cfg.Classify.Workers, WorkerChannel: cfg.Classify.WorkerChannel,
-		MaxInflightBytes: int64(cfg.Classify.MaxInflightBytes), CacheEntries: cfg.Classify.CacheEntries,
-		Allowlist: cfg.Settings.Allowlist, Ignore: cfg.Settings.Ignore,
+		MaxInflightBytes: int64(cfg.Classify.MaxInflightBytes), MaxHeldBytes: int64(cfg.Classify.MaxHeldBytes),
+		CacheEntries: cfg.Classify.CacheEntries,
+		Allowlist:    cfg.Settings.Allowlist, Ignore: cfg.Settings.Ignore,
 		DeniedViews: cfg.Classify.DeniedViews, AllowedFunctions: cfg.Classify.AllowedFunctions,
 	}, path.primaryLoader.Snapshot, path.admission, store, clock, logger)
 
-	path.sampler = wal.NewSampler(samplerConnection, clock, charger, wal.SamplerConfig{
+	path.sampler = wal.NewSampler(samplerConnection, clock, overhead, wal.SamplerConfig{
 		Interval: cfg.WAL.SampleInterval.Std(), IdleInterval: cfg.WAL.IdleSampleInterval.Std(), History: samplerHistory,
 	})
 	progress := &lazySubscriptionProgress{
 		querier: progressConnection, subscription: cfg.Replication.Subscription, snapshots: path.shadowLoader.Snapshot,
 	}
+	// The subscription source runs on the shadow, so its polls aren't
+	// primary overhead and the gate gets no charger.
 	path.gate = shadow.NewGate(shadow.GateConfig{
 		MaxBytes: int64(cfg.Gate.MaxBytes), MaxAge: cfg.Gate.MaxAge.Std(),
 		PollInterval: cfg.Gate.ProgressPollInterval.Std(), PollTimeout: cfg.Gate.PollTimeout.Std(),
@@ -226,13 +257,25 @@ func assembleShadowPath(cfg config.Config, store *results.Store, clock model.Clo
 		}
 		path.allowList, allowed = allowList, allowList.Allowed
 	}
-	dispatcher := shadow.NewDispatcher(store, unverifiedCandidates{outcomes: store}, path.admission, types, allowed, logger, metrics)
-	limits := shadow.ResultLimits{
+	limits := jobconn.ResultLimits{
 		CanonicalMaxValueBytes: int(cfg.Compare.CanonicalMaxValueBytes), ExampleBytes: int(cfg.Compare.ExampleBytes),
 	}
+	path.recheckPool = recheck.NewPool(jobconn.PgDialer(cfg.Roles.RecheckDSN, limits, clock), clock,
+		cfg.Recheck.Pool, cfg.Recheck.LockTimeout.Std(), logger)
+	round := &recheck.Round{
+		Primary: path.recheckPool, Shadow: shadow.NewRecheckSubmitter(path.admission, clock), Stamper: path.sampler,
+		Budget: budget, Clock: clock, MaxRounds: cfg.Recheck.MaxRounds, Allowed: allowed,
+		ConfirmDelay: cfg.Recheck.ConfirmDelay.Std(), SecondConfirmDelay: cfg.Recheck.SecondConfirmDelay.Std(),
+	}
+	path.scheduler = recheck.NewScheduler(round, budget, store, clock, recheck.SchedulerConfig{
+		Concurrency: cfg.Recheck.Pool, MaxWait: cfg.Recheck.CandidateMaxWait.Std(),
+		MaxCandidateBytes: int(cfg.Recheck.MaxCandidateBytes), ChurnLimit: cfg.Recheck.ChurnLimit,
+		WarmupEnds: store.WarmupEnds(), MaxShapeRecords: cfg.Results.MaxShapes,
+	}, logger, metrics.Rechecks)
+	dispatcher := shadow.NewDispatcher(store, path.scheduler, path.admission, types, allowed, logger, metrics)
 	path.pool = shadow.NewPool(shadow.WorkerConfig{
 		Workers: cfg.Shadow.Workers, StatementTimeout: cfg.Shadow.StatementTimeout.Std(), LockTimeout: cfg.Shadow.LockTimeout.Std(),
-	}, shadow.PgDialer(cfg.Roles.ShadowDSN, limits, clock), path.gate, dispatcher, path.admission, types, clock, logger)
+	}, jobconn.PgDialer(cfg.Roles.ShadowDSN, limits, clock), path.gate, dispatcher, path.admission, types, clock, logger)
 
 	path.preflight = preflight.New(preflight.Config{
 		Publication: cfg.Replication.Publication, Subscription: cfg.Replication.Subscription,
@@ -257,9 +300,11 @@ func (p *shadowPath) startShadowPath(ctx context.Context, logger *slog.Logger) {
 		}
 	}
 	p.classifier.Start()
-	p.pool.Start(p.background) //nolint:contextcheck // the pool outlives startup; drain stops it through Stop
+	p.pool.Start(p.background)      //nolint:contextcheck // the pool outlives startup; drain stops it through Stop
+	p.scheduler.Start(p.background) //nolint:contextcheck // the same, through the recheck component
 	loops := []func(context.Context){
 		p.primaryLoader.Run, p.shadowLoader.Run, p.sampler.Run, p.gate.Run, p.admission.Run, p.preflight.Watch,
+		p.budget.Run,
 	}
 	if p.allowList != nil {
 		loops = append(loops, func(ctx context.Context) { p.refreshAllowList(ctx, logger) })
@@ -302,6 +347,7 @@ func (p *shadowPath) stopBackgroundLoops(ctx context.Context) error {
 // failure after start goes to internalErrors.
 func (p *proxy) start(ctx context.Context, cfg config.Config) error {
 	p.startShadowPath(ctx, p.logger)
+	p.backgroundDone.Go(func() { p.report.writeInterim(p.background) }) //nolint:contextcheck // stopped with the background loops
 	var listenConfig net.ListenConfig
 	clientListener, err := listenConfig.Listen(ctx, "tcp", cfg.Listen)
 	if err != nil {
@@ -337,8 +383,10 @@ func (p *proxy) runOptions(cfg config.Config, signals <-chan os.Signal, logger *
 		Registry:       p.registry,
 		Readiness:      p.admin,
 		// Drain step 4, in order: sessions' final records, the classifier's
-		// queued records, the gate's jobs, the workers' current jobs, then
-		// the background loops.
+		// queued records, the gate's jobs, the workers' current jobs and the
+		// rechecks. Every statement is counted by then, so step 5 writes the
+		// report, before the background loops close the catalog connection
+		// that format_type uses.
 		Components: []lifecycle.Component{
 			{Name: "session records", Stop: func(context.Context) error {
 				p.stopRecords()
@@ -350,6 +398,18 @@ func (p *proxy) runOptions(cfg config.Config, signals <-chan os.Signal, logger *
 				return nil
 			}},
 			{Name: "shadow workers", Stop: p.pool.Stop},
+			// Rechecks stop after the workers, so candidates from the
+			// workers' last jobs are counted (as unverified (budget) if they
+			// can't run); a recheck waiting for S′ gets the drain as its
+			// reply.
+			{Name: "recheck", Stop: func(ctx context.Context) error {
+				if err := p.scheduler.Stop(ctx); err != nil {
+					return err
+				}
+				p.recheckPool.Close()
+				return nil
+			}},
+			{Name: "report", Stop: p.report.writeFinal},
 			{Name: "background loops", Stop: p.stopBackgroundLoops},
 			// The admin server stops last, so metrics stay readable for
 			// the whole drain.
@@ -372,4 +432,29 @@ func (p *proxy) runOptions(cfg config.Config, signals <-chan os.Signal, logger *
 		Signals:       signals,
 		Logger:        logger,
 	}
+}
+
+const healthcheckTimeout = 2 * time.Second
+
+// checkHealth is the -healthcheck mode: the proxy image has no shell or
+// curl, so its container healthcheck runs the binary against /readyz.
+func checkHealth(url string, logOutput io.Writer) int {
+	ctx, cancel := context.WithTimeout(context.Background(), healthcheckTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		_, _ = fmt.Fprintf(logOutput, "understudy: -healthcheck: %v\n", err)
+		return 1
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		_, _ = fmt.Fprintf(logOutput, "understudy: -healthcheck: %v\n", err)
+		return 1
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		_, _ = fmt.Fprintf(logOutput, "understudy: -healthcheck: %s\n", response.Status)
+		return 1
+	}
+	return 0
 }

@@ -63,8 +63,21 @@ type observer struct {
 	transaction transactionTracker
 	settings    settingsTracker
 	result      resultProgress
-	lastReply   time.Time
-	dataRow     pgproto3.DataRow
+	// lastFinish is when the primary last finished a piece of work: a
+	// statement's completion, error or suspension, or a ReadyForQuery.
+	lastFinish time.Time
+	dataRow    pgproto3.DataRow
+	// deferred is the last extended-protocol statement, whose record waits
+	// for the next backend message to learn whether it ended its unit.
+	deferred *deferredStatement
+}
+
+// deferredStatement is a completed statement's record and what the emitter
+// needs with it, taken when the statement completed.
+type deferredStatement struct {
+	record   model.StatementRecord
+	unit     unitPosition
+	reported []model.Setting
 }
 
 func newObserver(logger *slog.Logger, emitter recordEmitter, canonicalMaxValueBytes int) *observer {
@@ -267,6 +280,7 @@ func (o *observer) observeBackend(message wire.Message) {
 		o.unansweredSyncs = max(0, o.unansweredSyncs-1)
 	}
 	if o.isPassThrough {
+		o.flushDeferred(message.Type == 'Z' && o.lastStatus == 'I')
 		o.result = resultProgress{}
 		o.countPassThrough(message)
 		return
@@ -285,7 +299,9 @@ func (o *observer) observeBackend(message wire.Message) {
 		} else {
 			o.observeReady(message)
 		}
-		o.lastReply = o.now()
+		if isFinish(message.Type) {
+			o.lastFinish = o.now()
+		}
 	}
 }
 
@@ -298,7 +314,7 @@ func (o *observer) observeStartup(message wire.Message) {
 			o.transaction.ready(message.Body()[0])
 		}
 		o.phase = phaseReady
-		o.lastReply = o.now()
+		o.lastFinish = o.now()
 	}
 }
 
@@ -533,6 +549,7 @@ func (o *observer) enterDiscard() {
 }
 
 func (o *observer) observeReadyForQuery(status byte) {
+	o.flushDeferred(status == 'I')
 	head := o.head()
 	if head == nil || (head.kind != requestSync && head.kind != requestQuery && head.kind != requestFunctionCall) {
 		o.switchToPassThrough("unexpected ReadyForQuery", 'Z')
@@ -577,12 +594,28 @@ func (o *observer) beginResult(head *request, columns []model.Column) {
 }
 
 // statementStart estimates when the server started a statement: when its
-// request was sent, or when the server last replied, whichever is later.
+// request was sent, or when the server last finished something, whichever
+// is later. Other replies don't count: the server buffers ParseComplete,
+// BindComplete and RowDescription until a Sync or a full buffer, so they
+// arrive with the rows, after the work. In a pipeline flushed at once, the
+// first statement gets the batch's server time and the rest about none, so
+// the sum is right even though the split isn't.
 func (o *observer) statementStart(head *request) time.Time {
-	if o.lastReply.After(head.sentAt) {
-		return o.lastReply
+	if o.lastFinish.After(head.sentAt) {
+		return o.lastFinish
 	}
 	return head.sentAt
+}
+
+// isFinish reports whether a backend message ends a piece of server work:
+// CommandComplete, EmptyQueryResponse, ErrorResponse, PortalSuspended or
+// ReadyForQuery.
+func isFinish(messageType byte) bool {
+	switch messageType {
+	case 'C', 'I', 'E', 's', 'Z':
+		return true
+	}
+	return false
 }
 
 // finishResult fills the result fields of a record and resets the result.
@@ -621,6 +654,14 @@ func (o *observer) completeExecute(head *request, tag, code string, isSuspended 
 		if bound.isLarge {
 			record.Reason = outcome.LargeMessage
 		}
+		// A result with no rows sends no DataRow, so it starts here, from
+		// the portal's description. A portal described with NoData has no
+		// columns and returns no result.
+		if !o.result.isActive && code == "" {
+			if columns := bound.resultColumns(); columns != nil {
+				o.beginResult(head, columns)
+			}
+		}
 	}
 	o.finishResult(&record, head)
 	o.emitStatement(record)
@@ -645,8 +686,30 @@ func (o *observer) emitFunctionCall(head *request, code string) {
 	o.emitStatement(record)
 }
 
+// emitStatement sends a completed statement's record. A simple Query's
+// statements go at once, since the Query's end closes their unit. An
+// extended-protocol statement's record is deferred to the next statement
+// or ReadyForQuery, which tells whether it was the last in its unit.
 func (o *observer) emitStatement(record model.StatementRecord) {
-	o.emitter.statement(record, o.transaction.nextStatement(), o.settings.snapshot())
+	o.flushDeferred(false)
+	unit, reported := o.transaction.nextStatement(), o.settings.snapshot()
+	if record.QueryIndex >= 0 {
+		o.emitter.statement(record, unit, reported)
+		return
+	}
+	o.deferred = &deferredStatement{record: record, unit: unit, reported: reported}
+}
+
+// flushDeferred sends the deferred statement's record, if there is one.
+// The primary-to-client loop calls it, and finish once both loops ended.
+func (o *observer) flushDeferred(isLastInUnit bool) {
+	if o.deferred == nil {
+		return
+	}
+	deferred := o.deferred
+	o.deferred = nil
+	deferred.record.IsLastInUnit = isLastInUnit
+	o.emitter.statement(deferred.record, deferred.unit, deferred.reported)
 }
 
 func (o *observer) reportParameter(body []byte) {
