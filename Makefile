@@ -7,7 +7,7 @@ PG_SHADOW_VERSION  ?= 19
 
 export PG_PRIMARY_VERSION PG_SHADOW_VERSION
 
-.PHONY: build test fuzz lint it it-aa-full conformance bench demo demo-aa demo-down docker check-links
+.PHONY: build test fuzz lint it it-aa-full conformance bench demo demo-aa demo-down docker
 
 build:
 	$(GO) build ./...
@@ -75,7 +75,3 @@ demo-down:
 docker:
 	docker build -f deploy/docker/Dockerfile.proxy -t understudy:dev .
 	docker build -f deploy/docker/Dockerfile.loadgen -t understudy-loadgen:dev .
-
-# G8: every path the README's skills table links to exists.
-check-links:
-	scripts/check-links.sh

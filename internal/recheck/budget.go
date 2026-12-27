@@ -13,8 +13,8 @@ import (
 
 // BudgetConfig holds the recheck.* budget settings.
 type BudgetConfig struct {
-	// Fraction of client primary time the proxy may spend on its own
-	// primary work.
+	// Fraction of client primary time the rechecks may spend on the
+	// primary.
 	Fraction float64
 	// Window bounds the balance: it holds at most Fraction times the client
 	// primary time observed in the last Window.

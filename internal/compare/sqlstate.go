@@ -22,7 +22,9 @@ const (
 	Infrastructure
 	// TimeoutOrLock covers 57014, 55P03, 40P01 and 40001.
 	TimeoutOrLock
-	// Configuration covers class 42: the query doesn't fit the shadow's schema.
+	// Configuration is 42501: the role lacks a grant. The rest of class 42,
+	// such as an undefined function or a datatype mismatch, is a query error,
+	// because a new version or schema rejecting a query is a finding.
 	Configuration
 	// ReadOnlyViolation is 25006, a write the classifier failed to catch.
 	ReadOnlyViolation
@@ -56,11 +58,11 @@ func Classify(code model.SQLSTATE) Category {
 		return TimeoutOrLock
 	case text == "25006":
 		return ReadOnlyViolation
+	case text == "42501":
+		return Configuration
 	case strings.HasPrefix(text, "08"), strings.HasPrefix(text, "53"),
 		strings.HasPrefix(text, "57P"), strings.HasPrefix(text, "58"):
 		return Infrastructure
-	case strings.HasPrefix(text, "42"):
-		return Configuration
 	}
 	return QueryError
 }

@@ -31,7 +31,7 @@ These extra primary reads are limited to about 1% of the time the primary spends
 Each run ends with one of three verdicts:
 
 - `fail`: at least one difference was confirmed, or a column type changed.
-- `not_enough_evidence`: nothing failed, but more than 10% of the differences ended unverified or unresolved, fewer than 80% of the reads that could be shadowed were shadowed, or the subscription reported an error.
+- `not_enough_evidence`: nothing failed, but more than 10% of the differences ended unverified or unresolved, fewer than 80% of the reads that could be shadowed belong to query shapes that were compared at least 20 times, or the subscription reported an error.
 - `pass`: none of the above.
 
 ## Try the demo
@@ -47,6 +47,8 @@ To see how Understudy handles faults, run `scripts/kill-shadow.sh` or `scripts/p
 ![The Understudy dashboard during the demo. The shadow was killed for 60 seconds near the start: shadow work was dropped, and the circuit breaker tripped and recovered.](docs/images/dashboard.png)
 
 [docs/sample-report.md](docs/sample-report.md) is the report from that run, and [docs/sample-report.json](docs/sample-report.json) is the same report as JSON. Its verdict is `fail`, and it reports both defects.
+
+[docs/results.md](docs/results.md) has the results of the longer runs: an identical shadow over 1 million reads, the load the rechecks put on the primary, the latency the proxy adds, the driver test suites, fuzzing and shutdown under load.
 
 ## Run it against your databases
 
@@ -72,7 +74,7 @@ The other test targets need Docker. `make it` runs the integration tests against
 - Clients must connect with TLS. Client certificate and GSSAPI authentication aren't supported, and a request for protocol 3.2 is negotiated down to 3.0.
 - The primary sees every connection as coming from the proxy's address.
 - Each proxy shadows one database. Sessions connected to other databases are passed through but not shadowed.
-- Some reads aren't shadowed because the shadow can't reproduce what they saw: reads in `REPEATABLE READ` or `SERIALIZABLE` transactions, reads after a transaction's first write, and reads before a write when the transaction then writes a table they read. Statements larger than 1 MiB aren't shadowed either. The verdict covers only the reads that were shadowed, and the report lists the most frequent skipped queries and why each was skipped.
+- Some reads aren't shadowed because the shadow can't reproduce what they saw: reads in `REPEATABLE READ` or `SERIALIZABLE` transactions, reads after a transaction's first write, and reads before a write when the transaction then writes a table they read. Statements aren't shadowed either if they arrive in a protocol message larger than 1 MiB, or if their SQL and parameters together exceed 64 KiB. The verdict covers only the reads that were shadowed, and the report lists the most frequent skipped queries and why each was skipped.
 - Understudy doesn't see writes made by triggers, including foreign key `ON DELETE` and `ON UPDATE` actions. A read that comes before such a write in the same transaction can be shadowed and show a difference.
 - Two cases can confirm a difference even though the shadow is correct. A result that changes and then changes back between the first and second primary reads, as queue tables often do, looks like a stable result. And if the primary takes more than about 1.1 seconds to make a commit visible, the commit can reach the shadow while the extra primary reads still miss it.
 - On a primary that uses synchronous replication, the recheck can't rule out lag, so a confirmed difference may still be lag. Understudy warns at startup when `synchronous_standby_names` is set.

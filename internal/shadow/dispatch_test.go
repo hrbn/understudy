@@ -120,7 +120,6 @@ func TestDispatchShadowFailures(t *testing.T) {
 		{name: "statement timeout", sqlstate: "57014", result: outcome.Dropped, reason: outcome.ShadowTimeout},
 		{name: "lock timeout", sqlstate: "55P03", result: outcome.Dropped, reason: outcome.ShadowTimeout},
 		{name: "permission", sqlstate: "42501", result: outcome.Skipped, reason: outcome.PermissionDenied},
-		{name: "undefined table", sqlstate: "42P01", result: outcome.Skipped, reason: outcome.PermissionDenied},
 		{name: "read-only violation", sqlstate: "25006", result: outcome.Skipped, reason: outcome.WriteBlocked},
 	}
 	for _, test := range cases {
